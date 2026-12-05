@@ -1,0 +1,74 @@
+# Declarative RBAC + RLS for the repo-scan dashboard.
+# Apply with:   make rbac     (runs superset/setup_rbac.py inside the container)
+# Verify with:  make verify   (runs superset/verify_rls.py)
+#
+# Model:
+#   * Every viewer gets the built-in Gamma role (read-only UI, no SQL Lab)
+#     plus `reader_role`, which grants access to the scan datasets.
+#   * Data visibility comes ONLY from RLS:
+#       - a Base filter `1 = 0` (group "division") hides everything from
+#         everyone except `unrestricted_roles`  -> fail-closed
+#       - one Regular filter per division role (same group "division"),
+#         OR-ed with the Base filter, re-opens that division's rows
+#       - optional suite roles (group "suite") narrow a user further; they are
+#         AND-ed with the division group.
+
+database:
+  name: ClickHouse Scans
+  # host/port/user/password come from CLICKHOUSE_* env vars
+  database: security
+
+datasets:
+  - table: repo_scan_results
+    schema: security
+    dttm_col: scanned_at
+
+reader_role: Scan_Reader
+unrestricted_roles: [Admin, Sec_Leadership]
+
+divisions:
+  payments:   Div_Payments
+  retail:     Div_Retail
+  enterprise: Div_Enterprise
+  platform:   Div_Platform
+  data:       Div_Data
+
+# Optional: roles that restrict a user to specific product suites.
+suite_roles:
+  Suite_Payments_Gateway: [gateway]
+
+dashboard:
+  title: Repository Scan Results
+  slug: repo-scan-results
+
+# Demo users for local testing. `expect_where` is an independent statement of
+# what the user should see, used by verify_rls.py to check RLS end to end.
+# Do not create these in production.
+demo_users:
+  - username: payments_user
+    roles: [Gamma, Scan_Reader, Div_Payments]
+    expect_where: "division = 'payments'"
+  - username: retail_user
+    roles: [Gamma, Scan_Reader, Div_Retail]
+    expect_where: "division = 'retail'"
+  - username: enterprise_user
+    roles: [Gamma, Scan_Reader, Div_Enterprise]
+    expect_where: "division = 'enterprise'"
+  - username: platform_user
+    roles: [Gamma, Scan_Reader, Div_Platform]
+    expect_where: "division = 'platform'"
+  - username: data_user
+    roles: [Gamma, Scan_Reader, Div_Data]
+    expect_where: "division = 'data'"
+  - username: multi_division_user
+    roles: [Gamma, Scan_Reader, Div_Payments, Div_Retail]
+    expect_where: "division IN ('payments', 'retail')"
+  - username: gateway_only_user
+    roles: [Gamma, Scan_Reader, Div_Payments, Suite_Payments_Gateway]
+    expect_where: "division = 'payments' AND product_suite = 'gateway'"
+  - username: security_lead
+    roles: [Gamma, Scan_Reader, Sec_Leadership]
+    expect_where: "1 = 1"
+  - username: unassigned_user
+    roles: [Gamma, Scan_Reader]
+    expect_where: "1 = 0"

@@ -1,0 +1,78 @@
+name: release
+
+# Publishing a GitHub release (tag like v4.1.1-r1) builds the image for
+# amd64 + arm64, pushes it to ghcr.io, and attaches an amd64 `docker save`
+# tarball to the release for transfer into the air-gapped network.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag to publish (e.g. 4.1.1-r1)"
+        required: true
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  SUPERSET_VERSION: "4.1.1"
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute names
+        id: meta
+        run: |
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          tag="${{ github.event.release.tag_name || inputs.tag }}"
+          tag="${tag#v}"
+          echo "image=ghcr.io/${owner}/superset-clickhouse" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/superset
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: SUPERSET_VERSION=${{ env.SUPERSET_VERSION }}
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:${{ env.SUPERSET_VERSION }}
+            ${{ steps.meta.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Apache Superset ${{ env.SUPERSET_VERSION }} with ClickHouse driver and RLS config for repo scan dashboards
+            org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
+
+      - name: Export air-gap bundle (amd64)
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in "$IMAGE" clickhouse/clickhouse-server:24.8 postgres:16 redis:7-alpine; do
+            docker pull --platform linux/amd64 "$i"
+          done
+          docker save "$IMAGE" clickhouse/clickhouse-server:24.8 postgres:16 redis:7-alpine \
+            | gzip > airgap-images-amd64.tar.gz
+          tar czf deploy-bundle.tar.gz docker-compose.yml .env.example Makefile clickhouse superset README.md
+          sha256sum airgap-images-amd64.tar.gz deploy-bundle.tar.gz > SHA256SUMS
+          gh release upload "${{ github.event.release.tag_name }}" \
+            airgap-images-amd64.tar.gz deploy-bundle.tar.gz SHA256SUMS --clobber

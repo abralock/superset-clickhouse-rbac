@@ -1,0 +1,29 @@
+name: ci
+
+# Builds the image, starts the full stack, applies RBAC and proves RLS works
+# for every demo user. Runs on every push / PR.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  e2e-rls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare env
+        run: cp .env.example .env
+      - name: Build image
+        run: docker compose build
+      - name: Start stack
+        run: docker compose up -d --wait --wait-timeout 600
+      - name: Apply RBAC / RLS
+        run: make rbac
+      - name: Verify RLS
+        run: make verify
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --tail 200
