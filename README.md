@@ -8,6 +8,9 @@ checked end to end by `make verify`.
 All images are hardened to pass corporate vulnerability scanners: **0 fixable
 HIGH/CRITICAL** findings in every image, checked on every build.
 
+> **Setting up access by hand on an existing Superset (no scripts)?** Follow
+> [`docs/MANUAL_SETUP.md`](docs/MANUAL_SETUP.md): step by step in the web UI.
+>
 > **AI assistants / operators: read [`AGENTS.md`](AGENTS.md).** It is the full,
 > self-contained guide: architecture, access model, tasks, security hardening,
 > troubleshooting. It is also inside the image at `/app/docs/AGENTS.md`.

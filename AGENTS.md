@@ -71,6 +71,7 @@ Repository layout (the same files are inside the Superset image under `/app/docs
 ```
 AGENTS.md                         this file
 README.md                         human quick start
+docs/MANUAL_SETUP.md              step-by-step manual setup of roles + RLS in the web UI
 docker-compose.yml                full stack
 .env.example                      every setting; copy to .env
 Makefile                          up / rbac / verify / scan / save ...
@@ -199,6 +200,12 @@ use the `docker compose exec ...` command shown in the `Makefile`.
 2. Point `.env` at the existing metadata DB, then run `docker compose up superset-init` (runs `superset db upgrade`).
 3. Start `superset`, then run `setup_rbac.py --no-demo-users` (idempotent; it updates rules in place).
 4. Run `verify_rls.py` against a staging copy with demo users, or test manually with real accounts.
+
+### Set up access by hand (no scripts)
+
+On a Superset where `setup_rbac.py` cannot be run (e.g. an existing production
+instance), follow `docs/MANUAL_SETUP.md` (in the image: `/app/docs/docs/MANUAL_SETUP.md`).
+It creates exactly the roles and rules of §4 through the web UI, with test steps.
 
 ### Onboard a person
 
