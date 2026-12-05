@@ -49,9 +49,23 @@ FEATURE_FLAGS = {
 FAB_ADD_SECURITY_API = True
 
 # Air-gapped: never call out to the internet.
+# dnspython is removed from the image (unpatchable CVEs on Python 3.10), so
+# make sure email validation never attempts DNS deliverability lookups.
+import email_validator  # noqa: E402
+
+email_validator.CHECK_DELIVERABILITY = False
+
 TALISMAN_ENABLED = _env("TALISMAN_ENABLED", "false").lower() == "true"
 MAPBOX_API_KEY = ""
 SCREENSHOT_LOCATE_WAIT = 0
 
 ROW_LIMIT = 50000
 SQLLAB_CTAS_NO_LIMIT = False
+
+# Site-specific overrides (LDAP/AD login, CSP, cache tuning, ...) without
+# rebuilding the image: mount a file at /app/pythonpath/superset_config_override.py.
+# Anything defined there replaces the values above.
+try:
+    from superset_config_override import *  # noqa: F401,F403
+except ImportError:
+    pass

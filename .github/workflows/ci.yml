@@ -1,23 +1,29 @@
 name: ci
 
-# Builds the image, starts the full stack, applies RBAC and proves RLS works
-# for every demo user. Runs on every push / PR.
+# Every push / PR: build all four images, block on any fixable HIGH/CRITICAL
+# vulnerability or repo secret/misconfiguration, then start the full stack and
+# prove RLS works for every demo user.
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  e2e-rls:
+  build-scan-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Prepare env
         run: cp .env.example .env
-      - name: Build image
+      - name: Build images
         run: docker compose build
+      - name: Vulnerability gate (images + repo)
+        run: make scan
       - name: Start stack
         run: docker compose up -d --wait --wait-timeout 600
       - name: Apply RBAC / RLS

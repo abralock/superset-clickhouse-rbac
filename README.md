@@ -1,24 +1,42 @@
-# Repo Scan Dashboard — Superset 4.1.1 + ClickHouse with division RLS
+# Repo Scan Dashboard: Superset 6.1 + ClickHouse with division RLS
 
-Superset dashboard over repository scan findings stored in ClickHouse. Each of the
-5 divisions only sees the product suites it owns, enforced with Superset
-**Row Level Security**, and verified end to end by `make verify`.
+A Superset dashboard of repository scan findings stored in ClickHouse, for an
+air-gapped corporate network. Each of the 5 divisions only sees the product
+suites it owns. This is enforced with Superset **Row Level Security** and
+checked end to end by `make verify`.
+
+All images are hardened to pass corporate vulnerability scanners: **0 fixable
+HIGH/CRITICAL** findings in every image, checked on every build.
+
+> **AI assistants / operators: read [`AGENTS.md`](AGENTS.md).** It is the full,
+> self-contained guide: architecture, access model, tasks, security hardening,
+> troubleshooting. It is also inside the image at `/app/docs/AGENTS.md`.
 
 ```
  scanners ─► ClickHouse (security.repo_scan_results)
                  ▲  read-only user superset_ro
                  │
-           Superset 4.1.1 ──► RLS adds  WHERE (1=0 OR division='payments') ...
+           Superset 6.1 ──► RLS adds  WHERE (1=0 OR division='payments') ...
                  │                    per logged-in user's roles
-           Postgres (metadata) · Redis (cache)
+           Postgres (metadata) · Valkey (cache)
 ```
+
+## Images (ghcr.io, amd64 + arm64)
+
+| Image | Based on | Runs as |
+|---|---|---|
+| `ghcr.io/abralock/superset-clickhouse` | apache/superset 6.1.0 + ClickHouse/Postgres drivers, hardened | `superset` |
+| `ghcr.io/abralock/repo-scan-clickhouse` | ClickHouse 25.8 LTS, patched | `clickhouse` |
+| `ghcr.io/abralock/repo-scan-postgres` | Postgres 17 alpine, patched | `postgres` |
+| `ghcr.io/abralock/repo-scan-valkey` | Valkey 8 alpine (BSD-licensed Redis replacement), patched | `valkey` |
 
 ## Quick start (local)
 
 ```bash
-make up       # builds the image, starts everything on http://localhost:8088
-make rbac     # database, dataset, roles, RLS filters, dashboard, demo users
+make up       # start everything on http://localhost:8088 (builds images if needed)
+make rbac     # database, dataset, roles, RLS rules, dashboard, demo users
 make verify   # logs in as every demo user and checks the rows they get
+make scan     # vulnerability + secret/misconfig gate (Trivy)
 ```
 
 Admin login: `admin` / `admin`. Demo users (password `Passw0rd!`):
@@ -33,67 +51,42 @@ Admin login: `admin` / `admin`. Demo users (password `Passw0rd!`):
 
 Dashboard: http://localhost:8088/superset/dashboard/repo-scan-results/
 
-## How the access model works
+## Access model in one paragraph
 
-All configuration lives in [`superset/rbac.yaml`](superset/rbac.yaml) and is applied by
-[`superset/setup_rbac.py`](superset/setup_rbac.py) (idempotent: safe to re-run).
+Every viewer has `Gamma` (read-only UI) + `Scan_Reader` (dataset access) + their
+`Div_<X>` role. A **Base** RLS rule `1 = 0` hides every row from everyone except
+`Admin` and `Sec_Leadership`. Each division has a **Regular** rule such as
+`division = 'payments'` in the same group (`division`). Rules in the same group are
+OR-ed, so a division user gets `(1=0 OR division='payments')`, and someone with no
+division role gets `1=0`, which shows nothing. Everything is declared in
+[`superset/rbac.yaml`](superset/rbac.yaml) and applied by `superset/setup_rbac.py`
+(idempotent). See [AGENTS.md §4](AGENTS.md#4-the-access-model-most-important-section).
 
-| Piece | Purpose |
-|---|---|
-| `Gamma` | Built-in read-only UI role, no SQL Lab |
-| `Scan_Reader` | `datasource_access` on the scan dataset(s) |
-| `Div_<X>` | No permissions; only identifies the division for RLS |
-| `Sec_Leadership`, `Admin` | Excluded from the deny filter, so they see all rows |
+## Air-gapped deployment
 
-RLS filters (Settings → Row Level Security), all on group key `division`:
-
-| Filter | Type | Roles | Clause |
-|---|---|---|---|
-| `deny_all_by_default` | **Base** | Admin, Sec_Leadership *(excluded)* | `1 = 0` |
-| `division_payments` | Regular | Div_Payments | `division = 'payments'` |
-| … one per division | Regular | Div_<X> | `division = '<x>'` |
-| `suite_suite_payments_gateway` | Regular, group `suite` | Suite_Payments_Gateway | `product_suite IN ('gateway')` |
-
-Filters with the same group key are **OR**-ed; different groups are **AND**-ed. So a
-division user gets `(1=0 OR division='payments')`, while a user with no division role
-gets `1=0` and sees nothing. Without the Base filter, a user you forgot to assign would
-see **all** rows. Superset 4.1.1 applies RLS to Admin as well, which is why Admin is
-listed as an exclusion.
-
-**Adding a division:** add it under `divisions:` in `rbac.yaml`, then run `make rbac`.
-**Onboarding a person:** give them `Gamma` + `Scan_Reader` + their `Div_<X>` role
-(UI: Settings → List Users).
-
-### Guard rails
-- The ClickHouse connection is hidden from SQL Lab, and `RLS_IN_SQLLAB` is on as a backup.
-- Superset connects as `superset_ro`, which has `readonly=2` and `SELECT ON security.*` only.
-- Each new dataset over scan data must be added under `datasets:` in `rbac.yaml`.
-  RLS is attached per dataset, so a dataset without the filters has no row restrictions.
-- `DASHBOARD_RBAC` is on, so the dashboard is only listed for division and leadership roles.
-
-## Production (air-gapped)
-
-The image is self-contained: the ClickHouse and Postgres drivers are baked in at
-build time, and nothing is downloaded at runtime.
-
-1. Publish a GitHub release (e.g. `v4.1.1-r1`). The `release` workflow pushes
-   `ghcr.io/<owner>/superset-clickhouse:{4.1.1-r1,4.1.1,latest}` (amd64 + arm64) and attaches
-   `airgap-images-amd64.tar.gz`, `deploy-bundle.tar.gz` and `SHA256SUMS` to the release.
-2. Copy those files across the air gap, check them with `sha256sum -c SHA256SUMS`, then
-   load the images: `gunzip -c airgap-images-amd64.tar.gz | docker load`.
-3. Point `.env` at your real Postgres, Redis and ClickHouse, and set real secrets.
-4. `docker compose up -d superset-init superset` (skip the bundled databases if you have your own).
+1. Download the release assets: `airgap-images-amd64.tar.gz`, `deploy-bundle.tar.gz`, `SHA256SUMS`.
+2. `sha256sum -c SHA256SUMS && gunzip -c airgap-images-amd64.tar.gz | docker load`
+3. `tar xzf deploy-bundle.tar.gz && cp .env.example .env`, then set every secret.
+4. Remove `clickhouse/initdb/02_seed.sql` (demo data), then run `docker compose up -d --wait`.
 5. `make rbac-prod` (same as `make rbac`, without demo users).
 
-If prod is already running Superset 4.1.1, you only need `superset/` from this repo. Run
-`setup_rbac.py --no-demo-users` inside your existing Superset container with the
-`CLICKHOUSE_*` env vars set.
+Upgrading an existing **Superset 4.1.x** instance: back up the metadata DB, then point
+`.env` at it and start `superset-init` (runs the migrations). A 4.1.1 DB with these RLS
+rules was migrated and re-tested on 6.1.0. See AGENTS.md §5.
+
+## Why Superset 6.1 and not 4.1.1
+
+4.1.x has unfixed HIGH CVEs, including **CVE-2025-48912 (RLS bypass via SQL
+injection)**. The RLS behaviour used here is identical in 4.1.1 and 6.1.0 (same
+source code). The full list of hardening changes and their reasons is in AGENTS.md §8.
 
 ## Layout
 
 ```
-docker/superset/      Dockerfile (offline driver install), superset_config.py, bootstrap.sh
+AGENTS.md             full guide for AI assistants and operators
+docker/superset/      hardened Superset image, config, security requirements
+docker/clickhouse|postgres|valkey/   patched supporting images (non-root)
 clickhouse/initdb/    schema, read-only user, synthetic demo data
 superset/             rbac.yaml, setup_rbac.py, verify_rls.py
-.github/workflows/    ci.yml (e2e RLS test), release.yml (ghcr.io + air-gap bundle)
+.github/workflows/    ci.yml (scan gate + e2e RLS test), release.yml (ghcr.io + air-gap bundle)
 ```

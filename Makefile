@@ -1,12 +1,16 @@
-IMAGE ?= ghcr.io/abralock/superset-clickhouse:4.1.1
-COMPOSE := docker compose
+COMPOSE  := docker compose
+REGISTRY ?= $(shell grep -E '^IMAGE_REGISTRY=' .env 2>/dev/null | cut -d= -f2 || echo ghcr.io/abralock)
+TAG      ?= $(shell grep -E '^IMAGE_TAG=' .env 2>/dev/null | cut -d= -f2 || echo latest)
+IMAGES   := superset-clickhouse repo-scan-clickhouse repo-scan-postgres repo-scan-valkey
+TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
+            -v $(CURDIR):/src:ro aquasec/trivy:0.77.0
 
-.PHONY: up down reset build rbac rbac-prod verify logs save
+.PHONY: up down reset build rbac rbac-prod verify scan scan-images scan-repo logs save
 
 .env:
 	cp .env.example .env
 
-build: .env           ## Build the Superset + ClickHouse driver image
+build: .env           ## Build all four images
 	$(COMPOSE) build
 
 up: .env              ## Start the stack (http://localhost:8088)
@@ -27,12 +31,21 @@ rbac-prod:            ## Apply superset/rbac.yaml without demo users
 verify:               ## Check RLS end to end for every demo user
 	$(COMPOSE) exec -T superset python /app/rbac/verify_rls.py
 
+scan: scan-images scan-repo  ## Vulnerability gate: 0 fixable HIGH/CRITICAL, no secrets/misconfig
+
+scan-images:          ## Trivy: fail on fixable HIGH/CRITICAL in any image
+	@set -e; for i in $(IMAGES); do \
+	  echo "== $(REGISTRY)/$$i:$(TAG)"; \
+	  $(TRIVY) image -q --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 $(REGISTRY)/$$i:$(TAG); \
+	done
+
+scan-repo:            ## Trivy: secrets + Dockerfile/compose misconfig in this repo
+	$(TRIVY) fs -q --scanners secret,misconfig --severity HIGH,CRITICAL --exit-code 1 /src
+
 logs:
 	$(COMPOSE) logs -f superset
 
-save:                 ## Export images to a tarball for the air-gapped network
-	docker pull --platform linux/amd64 clickhouse/clickhouse-server:24.8
-	docker pull --platform linux/amd64 postgres:16
-	docker pull --platform linux/amd64 redis:7-alpine
-	docker save $(IMAGE) clickhouse/clickhouse-server:24.8 postgres:16 redis:7-alpine | gzip > airgap-images.tar.gz
-	@echo "copy airgap-images.tar.gz across, then: gunzip -c airgap-images.tar.gz | docker load"
+save:                 ## Export all four images (amd64) to one tarball for the air gap
+	@for i in $(IMAGES); do docker pull --platform linux/amd64 $(REGISTRY)/$$i:$(TAG); done
+	docker save $(foreach i,$(IMAGES),$(REGISTRY)/$(i):$(TAG)) | gzip > airgap-images-amd64.tar.gz
+	@echo "copy airgap-images-amd64.tar.gz across, then: gunzip -c airgap-images-amd64.tar.gz | docker load"

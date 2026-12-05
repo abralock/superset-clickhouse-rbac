@@ -1,78 +1,122 @@
 name: release
 
-# Publishing a GitHub release (tag like v4.1.1-r1) builds the image for
-# amd64 + arm64, pushes it to ghcr.io, and attaches an amd64 `docker save`
-# tarball to the release for transfer into the air-gapped network.
+# Publishing a GitHub release (tag like v6.1.0-r1):
+#   1. builds each of the four images, scans it, and refuses to publish if
+#      Trivy finds any fixable HIGH/CRITICAL vulnerability
+#   2. pushes amd64 + arm64 images to ghcr.io/<owner>/<image>:{6.1.0-r1,latest}
+#   3. attaches an amd64 `docker save` bundle + deploy files for the air gap
 on:
   release:
     types: [published]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Image tag to publish (e.g. 4.1.1-r1)"
-        required: true
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
-  SUPERSET_VERSION: "4.1.1"
+  TRIVY_IMAGE: aquasec/trivy:0.77.0
 
 jobs:
-  image:
+  images:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: superset-clickhouse
+            context: .
+            file: docker/superset/Dockerfile
+          - name: repo-scan-clickhouse
+            context: docker/clickhouse
+            file: docker/clickhouse/Dockerfile
+          - name: repo-scan-postgres
+            context: docker/postgres
+            file: docker/postgres/Dockerfile
+          - name: repo-scan-valkey
+            context: docker/valkey
+            file: docker/valkey/Dockerfile
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Compute names
         id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          TAG: ${{ github.event.release.tag_name }}
+          NAME: ${{ matrix.name }}
         run: |
-          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          tag="${{ github.event.release.tag_name || inputs.tag }}"
-          tag="${tag#v}"
-          echo "image=ghcr.io/${owner}/superset-clickhouse" >> "$GITHUB_OUTPUT"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          owner="$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${owner}/${NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - name: Build amd64 for scanning
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          load: true
+          tags: scan-candidate:latest
+
+      - name: Vulnerability gate
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" \
+            image -q --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            scan-candidate:latest
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push (amd64 + arm64)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
-          context: docker/superset
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
           platforms: linux/amd64,linux/arm64
           push: true
-          build-args: SUPERSET_VERSION=${{ env.SUPERSET_VERSION }}
           tags: |
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
-            ${{ steps.meta.outputs.image }}:${{ env.SUPERSET_VERSION }}
             ${{ steps.meta.outputs.image }}:latest
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.description=Apache Superset ${{ env.SUPERSET_VERSION }} with ClickHouse driver and RLS config for repo scan dashboards
             org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.documentation=https://github.com/${{ github.repository }}/blob/main/AGENTS.md
 
+  bundle:
+    needs: images
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Export air-gap bundle (amd64)
-        if: github.event_name == 'release'
-        shell: bash
         env:
-          IMAGE: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          OWNER: ${{ github.repository_owner }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          for i in "$IMAGE" clickhouse/clickhouse-server:24.8 postgres:16 redis:7-alpine; do
-            docker pull --platform linux/amd64 "$i"
+          set -euo pipefail
+          owner="$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')"
+          tag="${RELEASE_TAG#v}"
+          images=""
+          for n in superset-clickhouse repo-scan-clickhouse repo-scan-postgres repo-scan-valkey; do
+            img="ghcr.io/${owner}/${n}:${tag}"
+            docker pull --platform linux/amd64 "$img"
+            images="$images $img"
           done
-          docker save "$IMAGE" clickhouse/clickhouse-server:24.8 postgres:16 redis:7-alpine \
-            | gzip > airgap-images-amd64.tar.gz
-          tar czf deploy-bundle.tar.gz docker-compose.yml .env.example Makefile clickhouse superset README.md
+          docker save $images | gzip > airgap-images-amd64.tar.gz
+          # pin the bundle's .env.example to this exact release
+          sed -i "s|^IMAGE_TAG=.*|IMAGE_TAG=${tag}|" .env.example
+          tar czf deploy-bundle.tar.gz AGENTS.md README.md docker-compose.yml .env.example Makefile clickhouse superset docker
           sha256sum airgap-images-amd64.tar.gz deploy-bundle.tar.gz > SHA256SUMS
-          gh release upload "${{ github.event.release.tag_name }}" \
-            airgap-images-amd64.tar.gz deploy-bundle.tar.gz SHA256SUMS --clobber
+          gh release upload "$RELEASE_TAG" airgap-images-amd64.tar.gz deploy-bundle.tar.gz SHA256SUMS --clobber

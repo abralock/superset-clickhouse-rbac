@@ -148,9 +148,9 @@ def upsert_dashboard(cfg: dict, table, viewer_roles: list) -> None:
     time_range = "Last quarter"
     charts = [
         ("Open findings", "big_number_total",
-         {"metric": "count", "adhoc_filters": [_eq("status", "open")], "subheader": "open findings"}),
+         {"metric": "count", "adhoc_filters": [_eq("status", "open")], **_big("open findings")}),
         ("Critical + high open", "big_number_total",
-         {"metric": "count", "subheader": "critical / high",
+         {"metric": "count", **_big("critical / high"),
           "adhoc_filters": [_eq("status", "open"), _in("severity", ["critical", "high"])]}),
         ("Findings by product suite and severity", "echarts_timeseries_bar",
          {"x_axis": "product_suite", "metrics": ["count"], "groupby": ["severity"],
@@ -202,6 +202,13 @@ def upsert_dashboard(cfg: dict, table, viewer_roles: list) -> None:
         "cross_filters_enabled": True,
     })
     db.session.commit()
+
+
+def _big(label):
+    # Superset 6.x renamed the big-number caption to "subtitle"; keep the legacy
+    # key too so the same params work on 4.x.
+    return {"subtitle": label, "subheader": label, "header_font_size": 0.4,
+            "subtitle_font_size": 0.15, "subheader_font_size": 0.15}
 
 
 def _eq(col, val):

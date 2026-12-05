@@ -1,0 +1,7 @@
+.git
+.github
+.env
+*.tar
+*.tar.gz
+**/__pycache__
+.DS_Store
