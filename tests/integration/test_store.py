@@ -6,7 +6,7 @@ import pytest
 import requests
 
 from ch import SYNC, URL, ch_query
-from dd_sync.clickhouse import ClickHouseClient, ClickHouseError, FindingStore, _ts
+from dd_sync.clickhouse import ClickHouseClient, ClickHouseError, FindingStore
 from dd_sync.transform import tombstone_row
 
 TABLE = "security.defectdojo_findings"
@@ -110,15 +110,10 @@ def test_query_error_carries_clickhouse_text(store):
         store._ch.query("SELECT * FROM security.no_such_table")
 
 
-def test_max_last_status_update_null_scope_is_none(store):
-    store.write([row(BASE + 20)])  # last_status_update NULL
-    m = store._ch.query("SELECT max(last_status_update) AS m FROM %s "
-                        "WHERE finding_id = %d" % (TABLE, BASE + 20))[0]["m"]
-    assert m is None and _ts(m) is None
-    m = store._ch.query("SELECT max(last_status_update) AS m FROM %s "
-                        "WHERE finding_id = %d" % (TABLE, BASE + 99999))[0]["m"]
-    assert _ts(m) is None  # no rows at all
-    assert _ts("1970-01-01 00:00:00") is None
+@pytest.mark.parametrize("result", [[], [{"m": None}], [{"m": "1970-01-01 00:00:00"}]])
+def test_max_last_status_update_none_when_no_value(store, monkeypatch, result):
+    monkeypatch.setattr(store._ch, "query", lambda sql, params=None: result)
+    assert store.max_last_status_update() is None
 
 
 def test_naive_t0_rejected(store):
@@ -151,9 +146,11 @@ def test_live_ids_synced_before_uses_latest_version(store):
 
 
 def test_resurrection_live_tombstone_live(store):
+    before = store.live_count()
     store.write([row(BASE + 33, T, product_id=9_100_203)])
     store.write([tombstone_row(BASE + 33, T + timedelta(seconds=1))])
     assert 9_100_203 not in store.live_product_state()
     store.write([row(BASE + 33, T + timedelta(seconds=2), product_id=9_100_203)])
     assert store.live_product_state()[9_100_203] == {("gateway", "payments")}
     assert BASE + 33 in store.live_ids_synced_before(T + timedelta(seconds=10))
+    assert store.live_count() == before + 1
