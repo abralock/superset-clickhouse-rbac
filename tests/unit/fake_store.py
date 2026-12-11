@@ -6,7 +6,9 @@ same argMax(..., synced_at) semantics in Python. On a synced_at tie the later wr
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
+
+from dd_sync.sync import resolve_divisions
 
 
 def _parse(value: Optional[str]) -> Optional[datetime]:
@@ -17,13 +19,17 @@ def _parse(value: Optional[str]) -> Optional[datetime]:
 
 
 class FakeStore:
-    def __init__(self, division_map: Dict[str, str]):
+    def __init__(self, division_map: Dict[str, Union[str, List[str]]]):
+        """division_map: suite -> division, or suite -> [division, ...] for several
+        security.product_suites rows of one suite (duplicates / an ambiguous mapping)."""
         self.division_map_data = dict(division_map)
         self.rows: List[dict] = []
 
     # --- Store protocol -------------------------------------------------------------
-    def division_map(self) -> Dict[str, str]:
-        return dict(self.division_map_data)
+    def suite_divisions(self) -> Dict[str, List[str]]:
+        # groupUniqArray semantics: distinct divisions per suite
+        return {suite: sorted(set([v] if isinstance(v, str) else v))
+                for suite, v in self.division_map_data.items()}
 
     def max_last_status_update(self) -> Optional[datetime]:
         values = [_parse(r.get("last_status_update")) for r in self.rows]
@@ -53,6 +59,16 @@ class FakeStore:
         self.rows.extend(dict(r) for r in rows)
 
     # --- test helpers ---------------------------------------------------------------
+    def division_map(self) -> Dict[str, str]:
+        """The resolved map a run would use (ambiguous suites -> '')."""
+        return resolve_divisions(self.suite_divisions())[0]
+
+    def add_mapping_row(self, suite: str, division: str) -> None:
+        """Insert one more product_suites row (without deleting the existing one)."""
+        cur = self.division_map_data.get(suite)
+        rows = [] if cur is None else ([cur] if isinstance(cur, str) else list(cur))
+        self.division_map_data[suite] = rows + [division]
+
     def _latest(self) -> Dict[int, dict]:
         latest: Dict[int, dict] = {}
         for r in self.rows:

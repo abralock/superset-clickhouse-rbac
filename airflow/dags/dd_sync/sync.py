@@ -15,13 +15,42 @@ log = logging.getLogger("dd_sync")
 
 
 class Store(Protocol):
-    def division_map(self) -> Dict[str, str]: ...
+    def suite_divisions(self) -> Dict[str, List[str]]: ...
     def max_last_status_update(self) -> Optional[datetime]: ...
     def live_count(self) -> int: ...
     def live_product_state(self) -> Dict[int, Set[Tuple[str, str]]]: ...
     def live_ids_synced_before(self, t0: datetime) -> Set[int]: ...
     def product_ids_of(self, ids: Set[int]) -> Dict[int, int]: ...
     def write(self, rows: List[dict]) -> None: ...
+
+
+def resolve_divisions(suite_divisions: Dict[str, List[str]]
+                      ) -> Tuple[Dict[str, str], Dict[str, List[str]]]:
+    """product_suite -> its distinct divisions  =>  (division map, ambiguous suites).
+
+    A suite with more than one distinct division (two security.product_suites rows that
+    disagree) maps to '' — fail closed: only Admin/Sec_Leadership see its findings. Picking
+    either row would put findings in a division at random."""
+    mapping: Dict[str, str] = {}
+    ambiguous: Dict[str, List[str]] = {}
+    for suite, divisions in suite_divisions.items():
+        distinct = sorted(set(divisions))
+        if len(distinct) == 1:
+            mapping[suite] = distinct[0]
+        else:
+            mapping[suite] = ""
+            ambiguous[suite] = distinct
+    return mapping, ambiguous
+
+
+def load_division_map(store: Store) -> Dict[str, str]:
+    """The run's division map; logs one ERROR per ambiguous suite. Called once per run."""
+    mapping, ambiguous = resolve_divisions(store.suite_divisions())
+    for suite, divisions in sorted(ambiguous.items()):
+        log.error("product suite %r maps to more than one division %s in "
+                  "security.product_suites; its findings get division '' (Admin/"
+                  "Sec_Leadership only) until one row is removed", suite, divisions)
+    return mapping
 
 
 class GuardError(RuntimeError):
@@ -68,7 +97,7 @@ class _Run:
 
 
 def run_full(s: Settings, dd: DefectDojoClient, store: Store, now: datetime) -> SyncResult:
-    return _full(s, dd, store, now, store.division_map())
+    return _full(s, dd, store, now, load_division_map(store))
 
 
 def _full(s: Settings, dd: DefectDojoClient, store: Store, now: datetime,
@@ -121,7 +150,7 @@ def _full(s: Settings, dd: DefectDojoClient, store: Store, now: datetime,
 
 def run_incremental(s: Settings, dd: DefectDojoClient, store: Store,
                     now: datetime) -> SyncResult:
-    division_map = store.division_map()
+    division_map = load_division_map(store)
     newest = store.max_last_status_update()
     if newest is None:
         return dataclasses.replace(_full(s, dd, store, now, division_map),

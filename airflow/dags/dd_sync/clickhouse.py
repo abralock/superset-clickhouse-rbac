@@ -69,9 +69,12 @@ class FindingStore:
     def __init__(self, ch: ClickHouseClient):
         self._ch = ch
 
-    def division_map(self) -> Dict[str, str]:
-        rows = self._ch.query("SELECT product_suite, division FROM security.product_suites")
-        return {r["product_suite"]: r["division"] for r in rows}
+    def suite_divisions(self) -> Dict[str, List[str]]:
+        """product_suite -> its distinct divisions (more than one = ambiguous mapping)."""
+        rows = self._ch.query(
+            "SELECT product_suite, groupUniqArray(division) AS divisions "
+            "FROM security.product_suites GROUP BY product_suite")
+        return {r["product_suite"]: sorted(r["divisions"]) for r in rows}
 
     def max_last_status_update(self) -> Optional[datetime]:
         rows = self._ch.query(

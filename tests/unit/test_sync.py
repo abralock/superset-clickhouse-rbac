@@ -580,3 +580,70 @@ def test_full_user_profile_error_no_tombstones(fake_dd):
     with pytest.raises(requests.HTTPError):
         run_full(settings(), client(fake_dd), store, NOW2)
     assert [r for r in store.rows if r["is_deleted"]] == []
+
+
+# --- ambiguous product_suites mapping (fail closed) -------------------------------------
+
+AMBIGUOUS_MSG = "maps to more than one division"
+
+
+def _errors(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.name == "dd_sync" and r.levelno == logging.ERROR]
+
+
+def test_ambiguous_suite_fails_closed_and_logs_error(fake_dd, caplog):
+    set_products(fake_dd, {5: 3, 9: 1})
+    fake_dd.findings = ([finding(i, 5, 3, RECENT) for i in (1, 2)]
+                        + [finding(4, 9, 1, RECENT)])
+    # billing has two product_suites rows with different divisions
+    store = FakeStore(dict(DIVISIONS, billing=["enterprise", "platform"]))
+
+    with caplog.at_level(logging.WARNING, logger="dd_sync"):
+        run_full(settings(), client(fake_dd), store, NOW1)
+
+    view = store.view_rows()
+    assert view[1]["division"] == "" and view[2]["division"] == ""  # leadership only
+    assert view[4]["division"] == "payments"                         # unaffected
+    errors = _errors(caplog)
+    assert len(errors) == 1
+    assert AMBIGUOUS_MSG in errors[0]
+    assert "'billing'" in errors[0] and "['enterprise', 'platform']" in errors[0]
+
+
+def test_duplicate_rows_same_division_not_ambiguous(fake_dd, caplog):
+    set_products(fake_dd, {5: 3})
+    fake_dd.findings = [finding(1, 5, 3, RECENT)]
+    store = FakeStore(dict(DIVISIONS, billing=["enterprise", "enterprise"]))
+
+    with caplog.at_level(logging.WARNING, logger="dd_sync"):
+        run_full(settings(), client(fake_dd), store, NOW1)
+
+    assert store.view_rows()[1]["division"] == "enterprise"
+    assert _errors(caplog) == []
+
+
+def test_ambiguous_suite_move_detection_does_not_flap(fake_dd, caplog):
+    set_products(fake_dd, {5: 3, 9: 1})
+    fake_dd.findings = ([finding(i, 5, 3, OLD) for i in (1, 2)]
+                        + [finding(4, 9, 1, RECENT)])  # RECENT sets the watermark
+    store = FakeStore(DIVISIONS)
+    run_full(settings(), client(fake_dd), store, NOW1)
+    assert store.view_rows()[1]["division"] == "enterprise"
+
+    # an admin inserts a second row for billing before deleting the old one
+    store.add_mapping_row("billing", "platform")
+    with caplog.at_level(logging.WARNING, logger="dd_sync"):
+        first = run_incremental(settings(), client(fake_dd), store, NOW2)
+    assert first.resynced_products == [5]  # enterprise -> '' once
+    assert {r["division"] for r in store.view_rows().values() if r["product_id"] == 5} == {""}
+    assert len(_errors(caplog)) == 1  # once per run, not per finding or per product
+
+    caplog.clear()
+    fake_dd.requests.clear()
+    with caplog.at_level(logging.WARNING, logger="dd_sync"):
+        second = run_incremental(settings(), client(fake_dd), store, NOW3)
+    assert second.resynced_products == []
+    assert not [r for r in finding_requests(fake_dd)
+                if r["query"].get("test__engagement__product") == "5"]
+    assert len(_errors(caplog)) == 1

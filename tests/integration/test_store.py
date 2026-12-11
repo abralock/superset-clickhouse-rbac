@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
 import requests
 
-from ch import SYNC, URL, ch_query
+from ch import ADMIN, SYNC, URL, ch_insert, ch_query
 from dd_sync.clickhouse import ClickHouseClient, ClickHouseError, FindingStore
+from dd_sync.sync import load_division_map
 from dd_sync.transform import tombstone_row
 
 TABLE = "security.defectdojo_findings"
@@ -100,7 +103,8 @@ def test_live_ids_synced_before(store):
 
 
 def test_division_map_reads_seed(store):
-    m = store.division_map()
+    assert store.suite_divisions()["gateway"] == ["payments"]
+    m = load_division_map(store)
     assert m["gateway"] == "payments"
     assert "legacy-tools" not in m
 
@@ -170,3 +174,24 @@ def test_product_ids_of_large_set(store):
     store.write([row(BASE + 42, T, product_id=9_100_304)])
     ids = set(range(BASE + 50_000, BASE + 70_000)) | {BASE + 42}
     assert store.product_ids_of(ids) == {BASE + 42: 9_100_304}
+
+
+def test_ambiguous_suite_maps_to_empty_division(store, caplog):
+    """Two product_suites rows for one suite with different divisions: fail closed."""
+    suite = "zz-test-ambiguous-" + uuid.uuid4().hex[:8]  # private: never a real suite
+    try:
+        ch_insert("security.product_suites",
+                  [{"division": d, "product_suite": suite}
+                   for d in ("payments", "retail", "retail")], user=ADMIN)
+        assert store.suite_divisions()[suite] == ["payments", "retail"]
+        with caplog.at_level(logging.ERROR, logger="dd_sync"):
+            mapping = load_division_map(store)
+        assert mapping[suite] == ""
+        assert mapping["gateway"] == "payments"  # normal suites unaffected
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 1
+        assert repr(suite) in errors[0] and "['payments', 'retail']" in errors[0]
+    finally:
+        ch_query("ALTER TABLE security.product_suites DELETE WHERE product_suite = '%s' "
+                 "SETTINGS mutations_sync=2" % suite)
+    assert suite not in store.suite_divisions()
