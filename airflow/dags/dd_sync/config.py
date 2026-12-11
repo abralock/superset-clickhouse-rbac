@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Mapping, Optional, Union
 
@@ -17,6 +18,22 @@ def _verify(value: Optional[str]) -> Verify:
     return value.strip()
 
 
+def _guard_ratio(value: object, source: str) -> float:
+    """Deletion-guard ratio in (0, 1]. 0 (or less) would silently disable the guard."""
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        return 0.8
+    try:
+        if isinstance(value, bool):
+            raise TypeError
+        ratio = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise ValueError("%s must be a number in (0, 1], got %r" % (source, value))
+    if math.isnan(ratio) or not 0 < ratio <= 1:
+        raise ValueError("%s must be in (0, 1] (0 would disable the deletion guard), got %r"
+                         % (source, value))
+    return ratio
+
+
 @dataclass
 class Settings:
     dd_api_url: str
@@ -32,6 +49,9 @@ class Settings:
     page_size: int = 500
     overlap_minutes: int = 30
     guard_ratio: float = 0.8
+
+    def __post_init__(self) -> None:
+        self.guard_ratio = _guard_ratio(self.guard_ratio, "guard_ratio")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Settings":
@@ -54,7 +74,7 @@ class Settings:
             ch_password=env["CLICKHOUSE_SYNC_PASSWORD"],
             dd_verify=_verify(env.get("DD_VERIFY")),
             ch_verify=_verify(env.get("CLICKHOUSE_VERIFY")),
-            guard_ratio=float(env.get("DD_SYNC_GUARD_RATIO") or 0.8),
+            guard_ratio=_guard_ratio(env.get("DD_SYNC_GUARD_RATIO"), "DD_SYNC_GUARD_RATIO"),
         )
 
 
@@ -103,4 +123,6 @@ def settings_from_conn_values(
         ch_url=_conn_url(ch_host, ch_schema, ch_port),
         ch_user=ch_login or "", ch_password=ch_password or "",
         dd_verify=_extra_verify(dd_extra), ch_verify=_extra_verify(ch_extra),
+        guard_ratio=_guard_ratio((dd_extra or {}).get("guard_ratio"),
+                                 "defectdojo_api extra guard_ratio"),
     )

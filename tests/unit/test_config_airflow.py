@@ -55,3 +55,15 @@ def test_schemeless_host_trailing_slash():
 def test_public_url_whitespace_stripped_and_blank_defaults():
     assert mk(public_url="  https://dojo.corp \n").dd_public_url == "https://dojo.corp"
     assert mk(public_url="   ").dd_public_url == "http://dd:8080"
+
+
+def test_guard_ratio_from_extra():
+    assert mk().guard_ratio == 0.8
+    assert mk(dd_extra={"guard_ratio": 0.5}).guard_ratio == 0.5
+    assert mk(dd_extra={"guard_ratio": "1"}).guard_ratio == 1.0
+
+
+@pytest.mark.parametrize("ratio", [0, -1, 1.5, "0", "x", float("nan"), True])
+def test_guard_ratio_from_extra_rejected(ratio):
+    with pytest.raises(ValueError, match="guard_ratio"):
+        mk(dd_extra={"guard_ratio": ratio})

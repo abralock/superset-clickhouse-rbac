@@ -159,3 +159,18 @@ def test_settings_from_env():
     assert s.dd_public_url == "http://pub"
     assert s.dd_verify == "/ca.pem" and s.ch_verify is False
     assert s.ch_url == "https://ch:8443" and s.guard_ratio == 0.5
+
+
+@pytest.mark.parametrize("ratio", ["0", "-0.5", "1.5", "nan", "inf", "abc"])
+def test_settings_from_env_rejects_bad_guard_ratio(ratio):
+    env = {"DD_API_URL": "http://dd:8080", "DD_API_TOKEN": "tok", "CLICKHOUSE_SYNC_USER": "u",
+           "CLICKHOUSE_SYNC_PASSWORD": "p", "DD_SYNC_GUARD_RATIO": ratio}
+    with pytest.raises(ValueError, match="DD_SYNC_GUARD_RATIO|guard_ratio"):
+        Settings.from_env(env)
+
+
+@pytest.mark.parametrize("ratio", ["1", "0.01", " 0.5 "])
+def test_settings_from_env_accepts_guard_ratio(ratio):
+    env = {"DD_API_URL": "http://dd:8080", "DD_API_TOKEN": "tok", "CLICKHOUSE_SYNC_USER": "u",
+           "CLICKHOUSE_SYNC_PASSWORD": "p", "DD_SYNC_GUARD_RATIO": ratio}
+    assert Settings.from_env(env).guard_ratio == float(ratio)
