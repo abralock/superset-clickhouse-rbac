@@ -43,5 +43,5 @@ jobs:
         if: failure()
         run: |
           docker compose logs --tail 200
-          docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo logs --tail 100 dd-uwsgi dd-initializer
+          docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo logs --tail 100 dd-uwsgi dd-initializer || true
           docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow logs --tail 100 airflow || true
