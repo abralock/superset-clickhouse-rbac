@@ -74,12 +74,15 @@ def main() -> int:
     ds_id = dataset_id(admin)
 
     failures = 0
+    lead_total = None
     print(f"{'user':<22} {'rows':>8} {'expected':>9}  divisions seen")
     for user in CONFIG["demo_users"]:
         got = superset_counts(login(user["username"], PASSWORD), ds_id)
         want = clickhouse_counts(ch, user["expect_where"])
         ok = got == want
         failures += not ok
+        if user["username"] == "security_lead":
+            lead_total = sum(got.values())
         divisions = sorted({k[0] for k in got})
         print(f"{user['username']:<22} {sum(got.values()):>8} {sum(want.values()):>9}  "
               f"{','.join(divisions) or '-'}  {'PASS' if ok else 'FAIL'}")
@@ -90,6 +93,10 @@ def main() -> int:
                 print(f"    LEAK: saw groups it should not: {sorted(extra)}")
             if missing:
                 print(f"    MISSING: {sorted(missing)}")
+
+    if lead_total == 0:
+        print("\nRLS verification FAILED: dataset is empty (run make sync-full first)")
+        return 1
 
     print("\nRLS verification", "FAILED" if failures else "PASSED")
     return 1 if failures else 0
