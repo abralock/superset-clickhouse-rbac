@@ -1,0 +1,300 @@
+from __future__ import annotations
+
+import copy
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+import requests
+
+from dd_sync.config import Settings
+from dd_sync.defectdojo import DefectDojoClient
+from dd_sync.http import make_session
+from dd_sync.sync import GuardError, run_full, run_incremental
+from dd_sync.transform import to_row
+from fake_store import FakeStore
+
+FIXTURE = json.loads((Path(__file__).parent.parent / "fixtures" / "finding_open.json").read_text())
+PTYPES = {1: "gateway", 2: "storefront", 3: "billing", 4: "legacy-tools"}
+DIVISIONS = {"gateway": "payments", "storefront": "retail", "billing": "enterprise"}
+OLD = "2026-12-01T00:00:00Z"
+RECENT = "2026-12-10T12:00:00Z"
+NOW1 = datetime(2026, 12, 11, 3, 0, 0, 123456, tzinfo=timezone.utc)
+NOW2 = NOW1 + timedelta(minutes=15)
+NOW3 = NOW2 + timedelta(minutes=15)
+
+
+def settings(page_size=500):
+    return Settings(dd_api_url="http://unused", dd_token="abc", dd_user=None, dd_password=None,
+                    dd_public_url="https://dd.example", ch_url="", ch_user="", ch_password="",
+                    page_size=page_size)
+
+
+def client(fake, page_size=500):
+    return DefectDojoClient(fake.url, fake.token, make_session(True, backoff_factor=0), page_size)
+
+
+def set_products(fake, products):
+    """products: {product_id: product_type_id}"""
+    fake.product_types = [{"id": i, "name": n} for i, n in sorted(PTYPES.items())]
+    fake.products = [{"id": pid, "name": "Product %d" % pid, "prod_type": pt}
+                     for pid, pt in sorted(products.items())]
+
+
+def finding(fid, pid, ptype, lsu, **over):
+    f = copy.deepcopy(FIXTURE)
+    f["id"] = fid
+    f["last_status_update"] = lsu
+    product = f["related_fields"]["test"]["engagement"]["product"]
+    product["id"] = pid
+    product["name"] = "Product %d" % pid
+    product["prod_type"] = {"id": ptype, "name": PTYPES[ptype]}
+    f.update(over)
+    return f
+
+
+def move_product(fake, pid, ptype):
+    for p in fake.products:
+        if p["id"] == pid:
+            p["prod_type"] = ptype
+    for f in fake.findings:
+        product = f["related_fields"]["test"]["engagement"]["product"]
+        if product["id"] == pid:
+            product["prod_type"] = {"id": ptype, "name": PTYPES[ptype]}
+
+
+def finding_requests(fake):
+    return [r for r in fake.requests if r["path"] == "/api/v2/findings/"]
+
+
+def seed_store(store, findings, now):
+    store.write([to_row(f, store.division_map(), "https://dd.example", now) for f in findings])
+
+
+def ts(i):
+    return "2026-12-10T%02d:%02d:00Z" % (10 + i // 60, i % 60)
+
+
+# --- incremental ------------------------------------------------------------------------
+
+def test_incremental_writes_only_changes(fake_dd):
+    set_products(fake_dd, {9: 1})
+    old = [finding(i, 9, 1, "2026-12-10T10:0%dZ" % i) for i in (1, 2, 3)]
+    new = [finding(i, 9, 1, "2026-12-10T12:0%dZ" % i) for i in (4, 5)]
+    fake_dd.findings = old + new
+    store = FakeStore(DIVISIONS)
+    seed_store(store, [finding(99, 9, 1, "2026-12-10T11:00:00Z")], NOW1)  # since = 10:30
+    for f in old:
+        seed_store(store, [f], NOW1)
+
+    result = run_incremental(settings(page_size=2), client(fake_dd, 2), store, NOW2)
+
+    written = sorted(r["finding_id"] for r in store.rows if r["synced_at"].startswith("2026-12-11 03:15"))
+    assert written == [4, 5]
+    assert result.mode == "incremental"
+    assert result.written == 2
+    reqs = finding_requests(fake_dd)
+    assert [(r["query"]["o"], r["query"]["offset"]) for r in reqs] == [
+        ("-last_status_update", "0"), ("-last_status_update", "2")]
+
+
+def test_incremental_null_timestamps_do_not_stop_paging(fake_dd):
+    set_products(fake_dd, {9: 1})
+    store = FakeStore(DIVISIONS)
+    seed_store(store, [finding(9999, 9, 1, "2026-12-10T09:00:00Z")], NOW1)
+    fake_dd.findings = ([finding(i, 9, 1, None) for i in (1, 2)]
+                        + [finding(i, 9, 1, ts(i)) for i in range(3, 603)])
+
+    result = run_incremental(settings(), client(fake_dd), store, NOW2)
+
+    assert result.written == 602
+    assert set(store.view_rows()) == set(range(1, 603)) | {9999}
+    assert len(finding_requests(fake_dd)) == 2
+
+
+def test_incremental_empty_store_runs_full(fake_dd):
+    set_products(fake_dd, {9: 1})
+    fake_dd.findings = [finding(i, 9, 1, RECENT) for i in (1, 2, 3)]
+    store = FakeStore(DIVISIONS)
+
+    result = run_incremental(settings(), client(fake_dd), store, NOW1)
+
+    assert result.mode == "incremental->full"
+    assert result.written == 3
+    assert set(store.view_rows()) == {1, 2, 3}
+    assert [r["query"]["o"] for r in finding_requests(fake_dd)] == ["id"]
+
+
+def test_false_positive_flip_updates_status(fake_dd):
+    set_products(fake_dd, {9: 1})
+    fake_dd.findings = [finding(i, 9, 1, RECENT) for i in (1, 2, 3)]
+    store = FakeStore(DIVISIONS)
+    run_full(settings(), client(fake_dd), store, NOW1)
+
+    fake_dd.findings[1]["false_p"] = True
+    fake_dd.findings[1]["last_status_update"] = "2026-12-11T03:05:00Z"
+    run_incremental(settings(), client(fake_dd), store, NOW2)
+
+    view = store.view_rows()
+    assert sorted(view) == [1, 2, 3]
+    assert view[2]["status"] == "false_positive"
+    assert view[1]["status"] == "open" and view[3]["status"] == "open"
+
+
+def test_moved_product_resynced(fake_dd):
+    set_products(fake_dd, {7: 1, 8: 2})
+    fake_dd.findings = ([finding(i, 7, 1, OLD) for i in (1, 2, 3)]
+                        + [finding(4, 8, 2, RECENT)])
+    store = FakeStore(DIVISIONS)
+    run_full(settings(), client(fake_dd), store, NOW1)
+    assert run_incremental(settings(), client(fake_dd), store, NOW2).resynced_products == []
+
+    move_product(fake_dd, 7, 2)  # gateway (payments) -> storefront (retail)
+    fake_dd.requests.clear()
+    result = run_incremental(settings(), client(fake_dd), store, NOW3)
+
+    assert result.resynced_products == [7]
+    rows7 = [r for r in store.view_rows().values() if r["product_id"] == 7]
+    assert len(rows7) == 3
+    assert all((r["product_suite"], r["division"]) == ("storefront", "retail") for r in rows7)
+    assert not [r for r in store.view_rows().values()
+                if r["product_id"] == 7 and r["division"] == "payments"]
+    assert {"o": "id", "test__engagement__product": "7"}.items() <= finding_requests(
+        fake_dd)[-1]["query"].items()
+
+
+def test_mapping_change_resyncs(fake_dd):
+    set_products(fake_dd, {5: 3, 8: 2})
+    fake_dd.findings = ([finding(i, 5, 3, OLD) for i in (1, 2)]
+                        + [finding(4, 8, 2, RECENT)])
+    store = FakeStore(DIVISIONS)
+    run_full(settings(), client(fake_dd), store, NOW1)
+
+    store.division_map_data["billing"] = "platform"
+    result = run_incremental(settings(), client(fake_dd), store, NOW2)
+
+    assert result.resynced_products == [5]
+    rows5 = [r for r in store.view_rows().values() if r["product_id"] == 5]
+    assert sorted(r["finding_id"] for r in rows5) == [1, 2]
+    assert {r["division"] for r in rows5} == {"platform"}
+
+
+def test_unmapped_reported(fake_dd, caplog):
+    set_products(fake_dd, {6: 4, 9: 1})
+    fake_dd.findings = ([finding(i, 6, 4, RECENT) for i in (1, 2, 3)]
+                        + [finding(4, 9, 1, RECENT)])
+    store = FakeStore(DIVISIONS)
+
+    with caplog.at_level(logging.WARNING, logger="dd_sync"):
+        result = run_full(settings(), client(fake_dd), store, NOW1)
+
+    view = store.view_rows()
+    assert [view[i]["division"] for i in (1, 2, 3)] == ["", "", ""]
+    assert view[4]["division"] == "payments"
+    assert result.unmapped == {"legacy-tools": 3}
+    warnings = [(r.name, r.levelno, r.getMessage()) for r in caplog.records]
+    assert warnings == [("dd_sync", logging.WARNING, "unmapped product suites: {'legacy-tools': 3}")]
+
+    # stored ('legacy-tools', '') equals the expected state: no endless re-sync
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="dd_sync"):
+        again = run_incremental(settings(), client(fake_dd), store, NOW2)
+    assert again.resynced_products == []
+
+
+# --- full -------------------------------------------------------------------------------
+
+def test_full_tombstones_deleted(fake_dd):
+    set_products(fake_dd, {9: 1})
+    fake_dd.findings = [finding(i, 9, 1, RECENT) for i in range(1, 11)]
+    store = FakeStore(DIVISIONS)
+    run_full(settings(), client(fake_dd), store, NOW1)
+
+    del fake_dd.findings[2]  # id 3 deleted in DefectDojo
+    result = run_full(settings(), client(fake_dd), store, NOW2)
+
+    assert result.mode == "full"
+    assert result.tombstoned == 1
+    assert 3 not in store.view_rows()
+    assert sorted(store.view_rows()) == [1, 2] + list(range(4, 11))
+
+
+def _hundred_live(fake_dd):
+    set_products(fake_dd, {9: 1})
+    fake_dd.findings = [finding(i, 9, 1, RECENT) for i in range(1, 101)]
+    store = FakeStore(DIVISIONS)
+    run_full(settings(), client(fake_dd), store, NOW1)
+    assert store.live_count() == 100
+    return store
+
+
+def test_full_guard_zero_results(fake_dd):
+    store = _hundred_live(fake_dd)
+    fake_dd.findings = []
+
+    with pytest.raises(GuardError, match=r"\b0\b.*\b100\b"):
+        run_full(settings(), client(fake_dd), store, NOW2)
+
+    assert [r for r in store.rows if r["is_deleted"]] == []
+    assert store.live_count() == 100
+
+
+def test_full_guard_threshold(fake_dd):
+    store = _hundred_live(fake_dd)
+    fake_dd.findings = fake_dd.findings[:79]
+    with pytest.raises(GuardError, match=r"\b79\b.*\b100\b"):
+        run_full(settings(), client(fake_dd), store, NOW2)
+    assert [r for r in store.rows if r["is_deleted"]] == []
+
+    fake_dd.findings.append(finding(80, 9, 1, RECENT))
+    result = run_full(settings(), client(fake_dd), store, NOW3)
+    assert result.tombstoned == 20
+    assert sorted(store.view_rows()) == list(range(1, 81))
+
+
+def test_full_guard_ignores_duplicates(fake_dd):
+    store = _hundred_live(fake_dd)
+    for f in fake_dd.findings[79:]:  # 21 now flagged duplicate: only 79 non-duplicates seen
+        f["duplicate"] = True
+    with pytest.raises(GuardError):
+        run_full(settings(), client(fake_dd), store, NOW2)
+
+
+def test_full_empty_everywhere_ok(fake_dd):
+    store = FakeStore(DIVISIONS)
+    result = run_full(settings(), client(fake_dd), store, NOW1)
+    assert (result.mode, result.fetched, result.written, result.tombstoned) == ("full", 0, 0, 0)
+    assert store.rows == []
+
+
+def test_full_error_midway_no_tombstones(fake_dd):
+    set_products(fake_dd, {9: 1})
+    fake_dd.findings = [finding(i, 9, 1, RECENT) for i in (1, 2, 3, 4, 5)]
+    store = FakeStore(DIVISIONS)
+    seed_store(store, fake_dd.findings + [finding(77, 9, 1, RECENT)], NOW1)  # 77: gone from DD
+    fake_dd.fail_after_pages = 1
+    fake_dd.status_on_fail = 500
+
+    with pytest.raises(requests.HTTPError):
+        run_full(settings(page_size=2), client(fake_dd, 2), store, NOW2)
+
+    view = store.view_rows()
+    assert sorted(fid for fid, r in view.items() if r["synced_at"].startswith("2026-12-11 03:15")) == [1, 2]
+    assert [r for r in store.rows if r["is_deleted"]] == []
+    assert 77 in view
+
+
+def test_duplicate_flagged_later_is_hidden(fake_dd):
+    set_products(fake_dd, {9: 1})
+    fake_dd.findings = [finding(i, 9, 1, RECENT) for i in (1, 2, 3)]
+    store = FakeStore(DIVISIONS)
+    run_full(settings(), client(fake_dd), store, NOW1)
+
+    fake_dd.findings[0]["duplicate"] = True
+    fake_dd.findings[0]["active"] = False
+    fake_dd.findings[0]["last_status_update"] = "2026-12-11T03:05:00Z"
+    run_incremental(settings(), client(fake_dd), store, NOW2)
+
+    assert sorted(store.view_rows()) == [2, 3]
