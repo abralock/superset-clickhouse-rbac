@@ -217,6 +217,140 @@ Delete the test users when done.
 
 ---
 
+## Switching to DefectDojo data (Superset 4.1.x / 6.1.x by hand)
+
+Use this on an existing Superset (Steps 1-8 above already done) when the scan findings now come from
+**DefectDojo** through the sync instead of being written to ClickHouse directly. **The RLS rules, roles and
+users are not touched**: the dataset keeps its name `repo_scan_results`, now pointing at a view, so every
+existing rule keeps working.
+
+### Before you start (answer all four; each one can block the switch)
+
+- [ ] **ClickHouse version and topology.** The new table needs `ReplacingMergeTree(ver, is_deleted)`:
+      ClickHouse **23.2 or newer**, and a **single server**. On a cluster you need `ON CLUSTER` DDL, Replicated
+      tables, a Distributed table sharded by `finding_id`, and a redesigned view: stop here and plan that first.
+      Check: `SELECT version();`
+- [ ] **Existing data in `security.repo_scan_results`, and whatever writes it today.** The migration renames the
+      old table to `repo_scan_results_legacy`. Decide what happens to that data: back-filled into DefectDojo,
+      dropped from the dashboard (kept as `_legacy`), or kept visible through a second dataset that carries
+      **every** RLS rule. **Repoint the writers to DefectDojo before the rename, or their inserts fail.**
+      The `_legacy` table has no RLS: never create a Superset dataset on it without the rules.
+- [ ] **Do DefectDojo Product Type names equal your current `product_suite` values?** If not, the
+      `product_suites` rows (step 2) and any suite RLS clauses (`product_suite IN (...)`) must change in the
+      **same window** as the switch. Otherwise division users see an empty dashboard (fail-closed, but an outage).
+- [ ] **Does your Airflow allow a DAG folder with a sub-package** (`dd_sync/`)? If not, put the contents of
+      `dd_sync/` next to the DAG file and fix the import in `defectdojo_clickhouse_sync.py`.
+      Also needed: Airflow 2.10, and DefectDojo 2.40 (API v2); the DAG uses only the standard library and `requests`.
+
+DefectDojo vocabulary: **Product Type** = product suite, **Product**, **Engagement** = repo, **Test type** =
+defect type.
+
+### 1. Run the ClickHouse migration
+
+From a machine with `clickhouse` (client) and the files of this project (`/app/docs/` in the Superset image has
+them), as a ClickHouse admin. It is idempotent:
+
+```bash
+CLICKHOUSE_HOST=<clickhouse-host> CLICKHOUSE_USER=<admin> CLICKHOUSE_PASSWORD=<pw> \
+CLICKHOUSE_SYNC_USER=dd_sync CLICKHOUSE_SYNC_PASSWORD=<new strong password> \
+  bash clickhouse/migrations/001_defectdojo.sh
+```
+
+It creates `security.defectdojo_findings` (key `finding_id` only), the view `security.repo_scan_results`,
+the user `dd_sync` (`INSERT, SELECT` on `defectdojo_findings`, `SELECT` on `product_suites`) and renames an
+old `repo_scan_results` **table** to `repo_scan_results_legacy`. `superset_ro` (Step 1) already has `SELECT`
+on `security.*`; nothing to change there.
+
+> Never create a Superset dataset on `defectdojo_findings` or `repo_scan_results_legacy`: they carry no RLS.
+> The only dataset is the view, and it must stay a `GROUP BY` view (never `FINAL`, AGENTS.md §4.4).
+
+### 2. Add the product suite to division rows
+
+Values must equal the DefectDojo Product Type names **exactly** (case and whitespace). As an admin:
+
+```sql
+INSERT INTO security.product_suites (division, product_suite) VALUES
+    ('payments', 'gateway'), ('payments', 'billing'), ('retail', 'storefront');
+```
+
+A suite without a row gets `division = ''` and is visible only to `Admin`/`Sec_Leadership` (the sync logs
+`WARNING unmapped product suites`). Change a mapping later with `ALTER TABLE security.product_suites DELETE
+WHERE product_suite = '...' SETTINGS mutations_sync = 2;` then `INSERT`; the next incremental sync moves the rows.
+
+### 3. Airflow: DAGs, connections and the DefectDojo service user
+
+1. Copy `airflow/dags/` (`defectdojo_clickhouse_sync.py` and `dd_sync/`) into the DAG folder.
+2. In **DefectDojo**, create a service user and give it the **global role Reader, granted directly to the
+   user (not through a group)**. Create an API v2 token for it (User profile, API v2 key).
+   Without the direct global role, findings of Products the user cannot see (including deleted Products) are
+   never removed from the dashboard (the sync logs two WARNINGs).
+3. In **Airflow** (Admin, Connections) create:
+
+| Name | Type | Content |
+|---|---|---|
+| `defectdojo_api` | HTTP | host = DefectDojo URL as the workers reach it (with `https://`); login empty; password = the API token; extra `{"verify": "/path/ca.pem"}` if you use a corporate CA |
+| `clickhouse_scans` | HTTP | ClickHouse HTTP endpoint (port 8123, or 8443 with TLS), login `dd_sync`, its password |
+
+   and, if managers open DefectDojo under a different URL than the workers use, the Variable
+   `defectdojo_public_url` (Admin, Variables). It becomes the target of every link on the dashboard.
+4. Unpause `defectdojo_sync_incremental` (every 15 min) and `defectdojo_sync_full` (daily 02:00).
+
+### 4. Run the full DAG once
+
+Trigger `defectdojo_sync_full`. When it succeeds, check in ClickHouse:
+
+```sql
+SELECT division, count() FROM security.repo_scan_results GROUP BY division ORDER BY division;
+```
+
+A `division` of `''` means unmapped suites (step 2). If the run fails with `GuardError`, nothing was removed:
+see AGENTS.md §9.
+
+### 5. Superset: dataset, calculated columns, charts
+
+1. **Datasets**, open `repo_scan_results`, ✎ **Edit dataset**. **Columns** tab: click **Sync columns from
+   source** (it picks up `finding_id`, `finding_url`, `found_at`, `status`, `product`, `defect_type`, ...).
+2. Still in **Columns**, **＋ Add item** twice (calculated columns), then Save:
+
+| Column | Type | SQL expression |
+|---|---|---|
+| `finding_link` | `STRING` | `concat('<a href="', finding_url, '" target="_blank">#', toString(finding_id), '</a>')` |
+| `severity_rank` | `INTEGER` | `multiIf(severity='critical',1,severity='high',2,severity='medium',3,severity='low',4,5)` |
+
+   `finding_link` is built from a URL the sync constructs (public base URL + integer id), so no scanner text
+   reaches the `href`.
+3. **Settings** tab of the dataset: set the **Default datetime** (main time column) to `found_at`. Save.
+4. Edit or replace the charts that used the old columns: `scanner` becomes `defect_type`, `scanned_at`
+   becomes `found_at`, the `status` values are now `open`, `false_positive`, `mitigated`, `risk_accepted`,
+   `out_of_scope`, `inactive`. Charts or filters that used `rule_id` have no equivalent column. "Open" big
+   numbers keep `status = 'open'`.
+5. **Findings table.** New chart, type **Table**, dataset `repo_scan_results`, filter `status` = `open`.
+   - **Query mode: Aggregate**, **Dimensions** (in this order): `finding_link`, `severity`, `title`,
+     `product_suite`, `product`, `repo`, `defect_type`, `found_at`; add the metric `COUNT(*)` if the editor
+     requires one. Sort by `severity_rank`, then `found_at` (ascending).
+   - **Customize** tab: tick **Render columns in HTML format** (on by default). Without it the link shows as
+     raw text. The cell HTML is sanitised: `<a href target title>` stays, scripts and event handlers are removed.
+   - Why Aggregate and not Raw: observed on Superset 6.1.0 with ClickHouse, a Raw-mode table does not
+     expand calculated columns (the query fails with `Unknown expression identifier finding_link`). Aggregate
+     mode groups by every column; one row per finding remains because `finding_link` contains the id.
+     4.1.x was not tested.
+   - Save it and add it to the dashboard.
+6. Optional native filters: **Product** (child of Product suite) and **Defect type**. Optional big number
+   "Marked false positive (last 30 days)": `COUNT(*)` with `status = 'false_positive'` and `last_status_update`
+   in the last 30 days.
+
+Known behaviour: with HTML rendering on, a finding title that contains HTML is shown as sanitised HTML
+(a title could still contain a link). Turning rendering off would also kill the review link.
+
+### 6. Test again
+
+Repeat **Step 8** with the three test users, against the new data: `test_payments` sees only payments rows and
+the same total as `SELECT count() FROM security.repo_scan_results WHERE division='payments'`;
+`test_leadership` sees all; `test_nobody` sees nothing. Then click a link as a payments user: DefectDojo opens
+the finding page; the same URL as a retail DefectDojo user answers 403.
+
+---
+
 ## Security note for Superset 4.1.x
 
 Superset **4.1.1 has CVE-2025-48912** (RLS bypass through SQL injection, fixed in

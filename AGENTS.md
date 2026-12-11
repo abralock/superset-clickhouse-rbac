@@ -11,14 +11,23 @@ exact versions shipped.
 ## 1. What this is
 
 A **security dashboard of repository scan results** (SAST, SCA, secrets, IaC,
-container findings) built on:
+container findings). **DefectDojo is the only source of the findings**: a sync
+(Airflow DAG, or `make sync` in the demo) copies them into ClickHouse, and the
+dashboard links every finding back to its DefectDojo page, where a manager
+triages it (for example marks it false positive). Superset never writes to
+DefectDojo. Built on:
 
 | Component | Version | Role |
 |---|---|---|
 | Apache Superset | **6.1.0** | Dashboards, login, role-based access, Row Level Security (RLS) |
-| ClickHouse | 25.8 LTS | Stores the scan findings (`security.repo_scan_results`) |
+| DefectDojo | 2.40 (already running in the corporate network; dev/CI copy 2.40.3) | Source of truth for findings and their status |
+| Airflow | 2.10 (already running in the corporate network) | Runs the sync DAGs `defectdojo_sync_incremental` / `defectdojo_sync_full` |
+| ClickHouse | 25.8 LTS | Stores the findings: table `security.defectdojo_findings`, view `security.repo_scan_results` (the Superset dataset) |
 | PostgreSQL | 17 (alpine) | Superset's own metadata DB (users, roles, dashboards, RLS rules) |
 | Valkey | 8 (alpine) | Cache (Redis-compatible, BSD licence) |
+
+DefectDojo 2.40 vocabulary used below: **Product Type** = product suite,
+**Product** = product, **Engagement** = repo, **Test type** = defect type.
 
 **The core requirement:** the company has **5 divisions**. Each person may only
 see scan results for the **product suites owned by their division**. A security
@@ -38,15 +47,24 @@ RLS test cases pass on a migrated 4.1.1 DB).
 ## 2. Architecture and data flow
 
 ```
- scanners (CI pipelines) ──INSERT──►  ClickHouse  security.repo_scan_results
-                                            ▲
-                                            │ SELECT only, user superset_ro (readonly=2)
-                                            │
+ scanners ─► DefectDojo 2.40 ──GET /api/v2/findings/?related_fields=true──► Airflow 2.10 DAG (or `make sync`)
+                                                                 │ lookup product_suite → division
+                                                                 │ (security.product_suites)
+                                                                 ▼   user dd_sync (INSERT)
+              ClickHouse  security.defectdojo_findings  (ReplacingMergeTree, key finding_id)
+                                  │
+              VIEW security.repo_scan_results = latest, non-deleted row per finding
+                                  ▲   ◄── Superset dataset (RLS rules attached here)
+                                  │ SELECT only, user superset_ro (readonly=2)
+                                  │
  browser ──login──► Superset 6.1 ──► builds SQL for each chart
                         │              + RLS: WHERE (1=0 OR division='payments') AND ...
                         │                   chosen from the logged-in user's roles
                         ├──► Postgres  (users, roles, RLS rules, dashboards)
                         └──► Valkey    (query/result cache; cache keys include RLS)
+
+ Dashboard table "Findings to review": link ──► <DefectDojo public URL>/finding/<id>
+                        (manager marks false positive there; the next sync updates the dashboard)
 ```
 
 Containers (see `docker-compose.yml`):
@@ -58,6 +76,15 @@ Containers (see `docker-compose.yml`):
 | `clickhouse` | `ghcr.io/abralock/repo-scan-clickhouse` | Runs `clickhouse/initdb/*` on first start (schema, read-only user, demo data) |
 | `postgres` | `ghcr.io/abralock/repo-scan-postgres` | Metadata DB |
 | `valkey` | `ghcr.io/abralock/repo-scan-valkey` | Cache |
+| `dd-sync` | same image as `superset` | One-shot runner of the sync (`make sync` / `make sync-full`), profile `sync`. Runs the same `dd_sync` Python package the DAGs call |
+
+Development/CI only, **not** in the release bundle, **not** scanned, never
+shipped (the corporate network already runs both):
+
+| Compose file | Make target | What |
+|---|---|---|
+| `docker-compose.defectdojo.yml` | `make defectdojo-up`, `defectdojo-seed`, `defectdojo-down` | Official DefectDojo 2.40.3 (nginx, uwsgi, celery, initializer, own Postgres/Redis), UI on `${DD_PORT:-8080}` |
+| `docker-compose.airflow.yml` | `make airflow-demo` | `apache/airflow:2.10.5` standalone with `airflow/dags` mounted and both connections preset, UI on `${AIRFLOW_PORT:-8082}` (user `admin`, password `AIRFLOW_ADMIN_PASSWORD`) |
 
 In production you may already have Postgres / ClickHouse / a cache: point the
 `.env` variables at them and run only `superset-init` + `superset`.
@@ -80,10 +107,20 @@ docker/superset/requirements-security.txt   Python drivers + CVE upgrades, with 
 docker/superset/superset_config.py          Superset config (env-driven) + override hook
 docker/superset/bootstrap.sh      db upgrade + create admin + superset init
 docker/{clickhouse,postgres,valkey}/Dockerfile   patched supporting images
-clickhouse/initdb/01_schema.sh    schema + read-only user (runs once on empty volume)
-clickhouse/initdb/02_seed.sql     SYNTHETIC demo data — do not use in production
+clickhouse/initdb/01_schema.sh    product_suites + read-only user; calls the migration below (runs once on empty volume)
+clickhouse/initdb/02_seed.sql     SYNTHETIC product_suites mapping for the demo (suite names = DefectDojo Product Types)
+clickhouse/migrations/001_defectdojo.sh   idempotent: table defectdojo_findings, view repo_scan_results, user dd_sync,
+                                  renames an old repo_scan_results TABLE to repo_scan_results_legacy (`make migrate`)
+airflow/dags/defectdojo_clickhouse_sync.py   the two DAGs (thin wrappers)
+airflow/dags/dd_sync/             sync logic, plain Python 3.8+ with only `requests`; no Airflow imports
+                                  (also the CLI: `python -m dd_sync incremental|full`)
+defectdojo/seed.py                mock data + users in a DefectDojo (`--prefix`, `--print-mapping`)
+docker-compose.defectdojo.yml     dev/CI only: DefectDojo 2.40.3
+docker-compose.airflow.yml        dev/CI only: Airflow 2.10 with the DAGs
+tests/unit, tests/integration     unit tests (no stack) and end-to-end tests (stack + DefectDojo)
+tests/perf/view_bench.sh          benchmark of the view at 1M/5M findings (not run in CI)
 superset/rbac.yaml                *** the access model: divisions, roles, users ***
-superset/setup_rbac.py            applies rbac.yaml to Superset (idempotent)
+superset/setup_rbac.py            applies rbac.yaml to Superset (idempotent); also builds the dashboard
 superset/verify_rls.py            proves each user sees exactly the right rows
 .github/workflows/ci.yml          build + vulnerability gate + end-to-end RLS test
 .github/workflows/release.yml     publishes images to ghcr.io + air-gap bundle
@@ -96,7 +133,7 @@ Inside the Superset image:
 | `/app/pythonpath/superset_config.py` | active config |
 | `/app/pythonpath/superset_config_override.py` | **optional, you mount it**: site settings (LDAP, CSP…) |
 | `/app/rbac/` | `rbac.yaml`, `setup_rbac.py`, `verify_rls.py` (compose mounts `./superset` over it) |
-| `/app/docs/` | copy of this repository's docs and deploy files |
+| `/app/docs/` | copy of this repository's docs and deploy files, including `airflow/dags/` and `defectdojo/` |
 | `/app/.venv/` | Superset's Python environment (use `/app/.venv/bin/python`) |
 
 Get the deploy files out of the image when you only have the image:
@@ -172,6 +209,17 @@ The Base `1 = 0` rule makes the system **fail closed**: someone given
 - The ClickHouse connection stays hidden from SQL Lab (`expose_in_sqllab = False`).
 - Division values in ClickHouse must match `rbac.yaml` keys **exactly** (case-sensitive).
   Rows with an unknown division are visible only to `Admin`/`Sec_Leadership`.
+- **The Superset dataset is the VIEW `security.repo_scan_results`** (`GROUP BY finding_id`, every column
+  `argMax(..., synced_at)`, tombstones dropped with `HAVING`). **Never replace it with `FINAL`** or point
+  the dataset at the table: Superset's RLS `WHERE` is applied outside the view, and with `FINAL` whether
+  ClickHouse filters before or after removing old row versions depends on version and settings
+  (`optimize_move_to_prewhere_if_final`, `use_skip_indexes_if_final`). Filtering first would let a stale row
+  of the old division through. With `GROUP BY`, an outer filter on a non-key column can only run after grouping.
+- **The key of `security.defectdojo_findings` stays `ORDER BY finding_id` only.** With `division` or
+  `product_suite` in the key, a Product moved to another Product Type would leave its old row under the old
+  division, and that division would keep seeing the finding.
+- `superset_ro` has `SELECT` on `security.*`, so it can also read the raw tables `defectdojo_findings`
+  and `repo_scan_results_legacy`. **They carry no RLS: never create a Superset dataset on them.**
 - After any access change, run `make verify` (or `verify_rls.py`). It must print `RLS verification PASSED`.
 
 ---
@@ -189,10 +237,16 @@ use the `docker compose exec ...` command shown in the `Makefile`.
    (or mirror the `ghcr.io/abralock/*` images into the internal registry and set `IMAGE_REGISTRY` in `.env`)
 4. `tar xzf deploy-bundle.tar.gz && cp .env.example .env`, then set **every** password and
    `SUPERSET_SECRET_KEY` (`openssl rand -base64 42`).
-5. Production: **remove `clickhouse/initdb/02_seed.sql`** (synthetic demo data) before the first ClickHouse start.
-6. `docker compose up -d --wait`
+5. Production: **replace `clickhouse/initdb/02_seed.sql`** (the demo `product_suites` mapping) with your real
+   mapping, or delete it and load the mapping afterwards (§ DefectDojo sync, step 3). Never leave the demo suites in.
+6. `docker compose up -d --wait` (a fresh ClickHouse volume creates the DefectDojo layout directly; an existing
+   ClickHouse needs `make migrate`, see § DefectDojo sync).
 7. Apply the access model **without demo users**: `make rbac-prod`
-8. Create real users (§ onboarding) or configure LDAP (§ LDAP), then test with one user per division.
+8. Connect DefectDojo (§ DefectDojo sync) and run the full sync once.
+9. Create real users (§ onboarding) or configure LDAP (§ LDAP), then test with one user per division.
+
+The DefectDojo and Airflow images are **not** in the release bundle (the corporate network already runs both).
+The bundle contains `airflow/dags/`, `defectdojo/seed.py` and the two opt-in compose files.
 
 ### Upgrade an existing Superset 4.1.x production instance
 
@@ -224,24 +278,98 @@ Leadership: `Gamma`, `Scan_Reader`, `Sec_Leadership`.
 `rbac.yaml` → `suite_roles:` add `Suite_Retail_Loyalty: [loyalty]`, run `make rbac-prod`,
 give the user their `Div_*` role **and** the suite role.
 
-### Connect real scanner data
+### DefectDojo sync (replaces "connect scanner data")
 
-Write rows into `security.repo_scan_results` (schema in `clickhouse/initdb/01_schema.sh`).
-Contract:
+Nothing writes to ClickHouse directly any more: all findings come from DefectDojo.
+The sync is the only writer of `security.defectdojo_findings` (user `dd_sync`).
 
-| Column | Required | Notes |
+**Layout in DefectDojo the sync expects:** Product Type (= product suite) → Product → Engagement (= repo) →
+Test (type = defect type) → Finding. Division is **not** in DefectDojo: it is looked up from the product suite
+in `security.product_suites`.
+
+**Behaviour (from the code, `airflow/dags/dd_sync/sync.py`):**
+
+| Run | Schedule | What it does |
 |---|---|---|
-| `scanned_at` | yes | DateTime, UTC |
-| `division` | **yes** | must equal a key of `divisions:` in `rbac.yaml` |
-| `product_suite` | **yes** | must belong to that division |
-| `repo`, `scanner`, `severity`, `rule_id`, `file_path`, `status` | yes | free text; `severity` ∈ critical/high/medium/low/info and `status` ∈ open/fixed/suppressed are what the charts expect |
+| incremental (`defectdojo_sync_incremental`) | every 15 min | Pages `GET /api/v2/findings/?related_fields=true&o=-last_status_update`, stops at the first finding older than `max(last_status_update)` minus a **30 min overlap**, and writes only **after the whole fetch succeeded**. Empty table: runs a full sync instead. `duplicate=true` findings become tombstones. It also detects **Product moves and `product_suites` mapping changes** (compares each Product's current suite and mapped division with the stored rows) and re-fetches and rewrites that Product's findings, so a moved finding changes division **within one incremental run**. |
+| full (`defectdojo_sync_full`) | daily 02:00 | Pages every finding and writes them (this also picks up severity/title edits). Then, only if every page succeeded, it tombstones findings that DefectDojo no longer returns. Before removing each one it confirms the deletion with `GET /api/v2/findings/{id}/`; a finding that still exists is kept (a WARNING reports how many). |
 
-Resolve `repo → product_suite → division` **at ingest time** (keep a mapping table
-such as `security.product_suites`); do not rely on query-time joins for security
-columns. The ingest user needs `INSERT` on the table; `superset_ro` must stay read-only.
+**Deletion guard.** If the full run saw fewer non-duplicate findings than `DD_SYNC_GUARD_RATIO` (default **0.8**) of
+the live findings in ClickHouse, it raises `GuardError`, writes **no** tombstones and fails the task (CLI exit code
+**2**; other errors exit 1). This stops a permission problem or outage from emptying the dashboard. Findings written
+before the check stay (they are correct rows). A failed run never tombstones anything.
 
-If you add a **new table or view** for Superset, add it under `datasets:` in
-`rbac.yaml` and run `make rbac-prod`, otherwise it has no RLS (§4.4).
+**Statuses** (`status` column, first match wins): `false_positive`, `out_of_scope`, `risk_accepted`, `mitigated`,
+`open`, `inactive`. `severity` is lower-case (critical/high/medium/low/info).
+
+**Airflow configuration** (no secrets in code). Copy `airflow/dags/` (keep the `dd_sync/` sub-package next to the
+DAG file) into the DAG folder. Only the standard library and `requests` are used; nothing is installed in Airflow.
+
+| Name | Kind | Content |
+|---|---|---|
+| `defectdojo_api` | Connection (type HTTP) | host = DefectDojo base URL the **Airflow workers** use (include `https://`); **login empty** and password = API v2 token of the sync user (or login + password = username/password); extra `{"verify": "/path/ca.pem"}` optional |
+| `clickhouse_scans` | Connection (type HTTP) | ClickHouse HTTP endpoint (8123, or 8443 for TLS), login `dd_sync`, its password; extra `{"verify": ...}` optional |
+| `defectdojo_public_url` | Variable (optional) | base URL **managers' browsers** use, if it differs from the API host. Default: the API host. It becomes the `finding_url` of every row |
+
+The CLI / `make sync` reads the same settings from `.env` (§7) instead of Airflow connections.
+
+**DefectDojo service user (required).** Create a user for the sync and give it the **global role Reader granted
+directly to the user** (User → Global role; not through a group). The API only returns what the token's user may
+see, and the sync checks `GET /api/v2/user_profile/` → `global_role`. Without it: findings of Products the user
+cannot see (including **deleted Products**) are never removed, and two WARNINGs are logged (see §9). Reader on only
+some Product Types makes the API return fewer findings: the guard then fails the full run.
+
+**Mapping `product_suites`** (division of each product suite; maintained by an admin with SQL, as an admin user,
+not `dd_sync`). Values must equal the DefectDojo **Product Type names exactly** (case and whitespace sensitive):
+
+```sql
+INSERT INTO security.product_suites (division, product_suite) VALUES ('payments', 'gateway'), ('payments', 'billing');
+-- change a mapping (rows are not updated in place): delete, then insert
+ALTER TABLE security.product_suites DELETE WHERE product_suite = 'gateway' SETTINGS mutations_sync = 2;
+INSERT INTO security.product_suites (division, product_suite) VALUES ('retail', 'gateway');
+```
+
+The next incremental run moves the rows. A suite not listed gets `division = ''`: only `Admin`/`Sec_Leadership`
+see it, and the run logs `WARNING unmapped product suites: {'<suite>': <count>}` (the run still succeeds). Suite RLS
+rules (`product_suite IN (...)`, `suite_roles` in `rbac.yaml`) must use the same DefectDojo names.
+
+**Existing ClickHouse (not a fresh volume).** `make migrate` runs `clickhouse/migrations/001_defectdojo.sh` (idempotent):
+creates `defectdojo_findings`, the view and user `dd_sync`, and renames an old `repo_scan_results` **table** to
+`repo_scan_results_legacy` (kept, never dropped; no RLS on it, see §4.4). Repoint anything that wrote to the old
+table to DefectDojo **before** migrating, or its inserts fail. Needs ClickHouse 23.2+ (`ReplacingMergeTree(ver, is_deleted)`)
+and a single server (a cluster needs `ON CLUSTER`/Replicated DDL and a redesigned view).
+
+**Run the demo locally (dev only).**
+
+```bash
+make up migrate defectdojo-up defectdojo-seed sync-full rbac verify
+make sync        # incremental sync, after changing something in DefectDojo
+make airflow-demo   # optional: the real DAGs in Airflow 2.10 (UI port AIRFLOW_PORT, default 8082)
+```
+
+`make defectdojo-up` first waits for the `dd-initializer` container to exit 0, then for the API (up to 900 s; the
+first start takes several minutes). The DefectDojo images are **amd64-only**: slow under emulation on Apple
+Silicon. `make airflow-demo` waits for `/health` (up to 300 s). `defectdojo-seed` creates 13 Product Types
+(`legacy-tools` deliberately unmapped), ~2,000 findings and the users `dd_sync` (global Reader), `payments_manager`
+(Writer on gateway/billing/fraud) and `retail_manager` (Writer on storefront/loyalty). DefectDojo UI port is
+`DD_PORT` (default **8080**; if busy, set `DD_PORT=8081` **and** `DD_PUBLIC_URL=http://localhost:8081` in `.env`,
+because the links on the dashboard use `DD_PUBLIC_URL`; `DD_API_URL` stays `http://defectdojo-nginx:8080`, the
+in-network address). After `make reset`, if `make airflow-demo` complains about a missing network, `docker rm` the
+stopped airflow container.
+
+**Inside the air gap (no demo DefectDojo).** Point `.env` (`DD_API_URL`, `DD_PUBLIC_URL`, token) at a **test
+instance** of the corporate DefectDojo, then:
+
+```bash
+export DD_API_URL=https://dojo-test.corp.example DD_ADMIN_USER=... DD_ADMIN_PASSWORD=... \
+       DD_SYNC_PASSWORD=... DD_DEMO_USER_PASSWORD=...
+python defectdojo/seed.py --prefix TEST-          # Product Types TEST-gateway, TEST-billing, ...
+python defectdojo/seed.py --prefix TEST- --print-mapping   # prints the product_suites INSERT; run it in ClickHouse
+make sync-full
+```
+
+`--prefix` is prepended to every Product Type name so nothing collides with real data. Never run the seed
+against the production DefectDojo.
 
 ### LDAP / Active Directory login (map AD groups to roles)
 
@@ -316,6 +444,16 @@ Demo users exist only for testing. In production, run `setup_rbac.py --no-demo-u
 | `CLICKHOUSE_HOST/PORT` | ClickHouse HTTP endpoint (8123) |
 | `CLICKHOUSE_USER/PASSWORD` | ClickHouse admin (used only by init scripts) |
 | `CLICKHOUSE_SUPERSET_USER/PASSWORD` | read-only account Superset uses |
+| `CLICKHOUSE_SYNC_USER/PASSWORD` | account the sync writes with (`INSERT, SELECT` on `defectdojo_findings`, `SELECT` on `product_suites`); created by the migration |
+| `DD_API_URL` | DefectDojo base URL the sync calls (demo: `http://defectdojo-nginx:8080`) |
+| `DD_PUBLIC_URL` | base URL managers' browsers use; becomes every `finding_url` (demo default `http://localhost:8080`) |
+| `DD_API_TOKEN` | API v2 token of the sync user; if empty, `DD_SYNC_USER` + `DD_SYNC_PASSWORD` are used |
+| `DD_SYNC_USER/PASSWORD` | username/password of the sync user (global Reader) |
+| `DD_VERIFY` | `true` (default), `false`, or a CA bundle path for DefectDojo TLS |
+| `CLICKHOUSE_SYNC_URL`, `CLICKHOUSE_VERIFY` | optional: full ClickHouse URL / TLS verify for the sync (default `http://CLICKHOUSE_HOST:CLICKHOUSE_PORT`) |
+| `DD_SYNC_GUARD_RATIO` | deletion guard threshold, default `0.8`; read by the CLI / `make sync-full` only (the Airflow DAGs always use 0.8); not in `.env.example` |
+| `DD_PORT`, `DD_DB_PASSWORD`, `DD_SECRET_KEY`, `DD_CREDENTIAL_AES_256_KEY`, `DD_ADMIN_USER/PASSWORD`, `DD_DEMO_USER_PASSWORD` | dev/CI-only DefectDojo (`docker-compose.defectdojo.yml`, `seed.py`); not used in production |
+| `AIRFLOW_PORT`, `AIRFLOW_ADMIN_PASSWORD` | dev-only Airflow (`docker-compose.airflow.yml`) |
 | `DEMO_USER_PASSWORD` | password for demo users (testing only) |
 | `TALISMAN_ENABLED` | `true` to enable Superset's CSP headers (recommended behind HTTPS) |
 
@@ -346,6 +484,11 @@ with **zero fixable HIGH/CRITICAL findings**.
 | Postgres: `gosu` replaced by `su-exec` | upstream `gosu` is a Go binary built with an old Go toolchain (26 Go stdlib CVEs); the entrypoint is rewritten to call Alpine's `su-exec` (same `<user> <cmd>` syntax) and `gosu` is deleted |
 | All images run as a **non-root user** (`superset`, `clickhouse`, `postgres`, `valkey`) | least privilege; also clears the Dockerfile misconfiguration check (Trivy DS-0002). ClickHouse needs write access to `/etc/clickhouse-server` (granted in its Dockerfile) because its entrypoint writes the admin user config |
 
+**ClickHouse version.** The image is pinned to **25.8 LTS**: its Dockerfile holds the `clickhouse*` packages during
+`apt-get upgrade` and fails the build unless `SELECT version()` starts with `25.8.`. Patch updates arrive by
+rebuilding on the latest `clickhouse/clickhouse-server:25.8` base tag. The releases v6.1.0-r1 and v6.1.0-r2
+shipped ClickHouse 26.11 by mistake (an unpinned upgrade); this is fixed in the DefectDojo branch.
+
 ### What remains (and why it cannot be fixed now)
 
 The Superset image (Debian 12) still reports about **24 HIGH findings with no fix
@@ -355,6 +498,14 @@ essential packages (`util-linux`, `ncurses`, `zlib1g`, `perl-base`, `gzip`,
 breaking the OS or Python's `sqlite3` module. Standard policy is to gate only on
 *fixable* findings (`--ignore-unfixed`); if your policy is stricter, these need a
 documented exception, or a Superset release built on a newer base.
+
+### Sizing of the view
+
+Every chart query aggregates the whole `defectdojo_findings` table through the view (`GROUP BY finding_id`).
+Measured with `tests/perf/view_bench.sh` (reproduces it; not run in CI): **1M findings** about 0.06 s for an
+aggregate chart query and 0.29 s for a raw-table query; **5M findings** 0.3-2.3 s aggregate and 2-8.5 s raw, on a
+container with about 2.9 GiB ClickHouse memory, where the `GROUP BY` spills to disk. Give ClickHouse enough
+memory (several GiB) for installs with millions of findings. Superset's result cache absorbs repeated views.
 
 ### How to scan (offline)
 
@@ -386,6 +537,14 @@ CI gates every build on: `trivy image --ignore-unfixed --severity HIGH,CRITICAL 
 | `/api/v1/chart/<id>/data` → 400 "no query context" | charts created by script have no saved query context; open and save each chart once in the UI. The dashboard itself is unaffected |
 | `superset-init` fails with `No module named 'PIL'` | the pillow import guard did not apply; check the Dockerfile patch step for the current Superset version |
 | ClickHouse exits with `Permission denied` under `/etc/clickhouse-server` | the image runs as `clickhouse`; keep the `chown`/`chmod u+w` step in `docker/clickhouse/Dockerfile` |
+| Dashboard empty before the first sync | the view is empty until `make sync-full` (or the full DAG) ran once; then check the user has `Div_*` |
+| `WARNING unmapped product suites: {...}` | a DefectDojo Product Type has no row in `security.product_suites` (or differs in case/whitespace). Its findings have `division = ''`: only `Admin`/`Sec_Leadership` see them. Insert the mapping (§5); the next incremental run fixes the rows |
+| Full sync fails with `GuardError` (CLI exit 2); "no tombstones written" | DefectDojo returned < `DD_SYNC_GUARD_RATIO` (80%) of the live findings: usually the sync user lost global Reader or DefectDojo had an outage. Nothing was removed. Fix the cause and rerun; if the drop is real (mass deletion), run `DD_SYNC_GUARD_RATIO=0.5 make sync-full`-style once with a lower ratio via the CLI (the DAG cannot be overridden) |
+| WARNING `the DefectDojo sync user has no global role; findings in products it cannot see are never tombstoned` | the sync user has no **directly granted** global role (a group role does not count). Grant global **Reader** to the user in DefectDojo |
+| WARNING `N findings in products not visible to the sync user were not tombstoned — check the sync user has global Reader` | same cause: deleted Products (and Products outside the user's Product Types) look like 404 to such a user, so their findings stay on the dashboard until fixed |
+| Dashboard link opens the wrong host or an unreachable one | `DD_PUBLIC_URL` / Airflow Variable `defectdojo_public_url` is wrong. Fix it and run a full sync: `finding_url` is rebuilt only for rows the sync writes, and a full run writes all of them |
+| DefectDojo shows 403 "you don't have permission" after clicking a link | the manager's DefectDojo account has no role on that Product Type (Writer is needed to mark false positive). DefectDojo permissions are separate from Superset's: align them |
+| "Findings to review" shows `Unknown expression identifier` | Superset 6.1 raw-mode tables do not expand calculated columns on ClickHouse (it rewrites `` `col` `` to `"col"`); the chart is built in **aggregate** mode by `setup_rbac.py`. Rerun `make rbac` |
 | ClickHouse init did not run | init scripts run only on an **empty** data volume; `make reset` (destroys data) or apply the SQL manually |
 | `ACCESS_DENIED` writing from Superset | expected: `superset_ro` is read-only |
 | Charts slow | check `ORDER BY (division, product_suite, repo, scanned_at)` still leads with the RLS columns |
