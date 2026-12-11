@@ -54,6 +54,8 @@ class ClickHouseClient:
 def _ts(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
+    if value.startswith("1970-01-01 00:00:00"):  # epoch zero == "no value"
+        return None
     fmt = "%Y-%m-%d %H:%M:%S.%f" if "." in value else "%Y-%m-%d %H:%M:%S"
     return datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
 
@@ -86,6 +88,8 @@ class FindingStore:
         return state
 
     def live_ids_synced_before(self, t0: datetime) -> Set[int]:
+        if t0.tzinfo is None:
+            raise ValueError("t0 must be timezone-aware")
         t0 = t0.astimezone(timezone.utc)
         value = t0.strftime("%Y-%m-%d %H:%M:%S") + ".%03d" % (t0.microsecond // 1000)
         rows = self._ch.query(
