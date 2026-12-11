@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from dd_sync import __main__ as cli
+from dd_sync import __main__ as cli, clients
 from fake_store import FakeStore
 from test_sync import DIVISIONS, _hundred_live, finding, set_products
 
@@ -15,7 +15,7 @@ def _env(fake):
 
 
 def _use_store(monkeypatch, store):
-    monkeypatch.setattr(cli, "FindingStore", lambda ch: store)
+    monkeypatch.setattr(clients, "FindingStore", lambda ch: store)
 
 
 def test_cli_incremental_json_line(fake_dd, monkeypatch, capsys):

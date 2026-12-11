@@ -13,7 +13,13 @@ services:
       - ./airflow/dags:/opt/airflow/dags:ro
     environment:
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      # The image entrypoint creates the admin user (standalone alone would generate a random password).
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
       _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+      # DD_API_URL must be the in-network URL (http://defectdojo-nginx:8080), not the public one.
       AIRFLOW_CONN_DEFECTDOJO_API: '{"conn_type":"http","host":"${DD_API_URL:-http://defectdojo-nginx:8080}","login":"${DD_SYNC_USER}","password":"${DD_SYNC_PASSWORD}"}'
       AIRFLOW_CONN_CLICKHOUSE_SCANS: '{"conn_type":"http","host":"http://clickhouse:8123","login":"${CLICKHOUSE_SYNC_USER}","password":"${CLICKHOUSE_SYNC_PASSWORD}"}'
-      AIRFLOW_VAR_DEFECTDOJO_PUBLIC_URL: ${DD_PUBLIC_URL:-http://localhost:8080}
+      AIRFLOW_VAR_DEFECTDOJO_PUBLIC_URL: ${DD_PUBLIC_URL:-http://localhost:${DD_PORT:-8080}}

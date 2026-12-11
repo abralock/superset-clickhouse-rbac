@@ -4,10 +4,8 @@ from datetime import datetime, timezone
 
 from airflow.decorators import dag, task
 
-from dd_sync.clickhouse import ClickHouseClient, FindingStore
+from dd_sync.clients import build_clients
 from dd_sync.config import Settings, settings_from_conn_values
-from dd_sync.defectdojo import DefectDojoClient
-from dd_sync.http import make_session
 from dd_sync.sync import run_full, run_incremental
 
 
@@ -27,8 +25,7 @@ def settings_from_airflow() -> Settings:
 
 def _run(fn):
     s = settings_from_airflow()
-    dd = DefectDojoClient.from_settings(s)
-    store = FindingStore(ClickHouseClient(s.ch_url, s.ch_user, s.ch_password, make_session(s.ch_verify)))
+    dd, store = build_clients(s)
     return dataclasses.asdict(fn(s, dd, store, datetime.now(timezone.utc)))
 
 

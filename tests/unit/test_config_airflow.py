@@ -40,3 +40,18 @@ def test_errors():
         mk(dd_host="")
     with pytest.raises(ValueError):
         mk(dd_login="", dd_password="")
+
+
+def test_verify_string_false():
+    assert mk(dd_extra={"verify": "false"}, ch_extra={"verify": "FALSE"}).dd_verify is False
+    assert mk(ch_extra={"verify": "false"}).ch_verify is False
+
+
+def test_schemeless_host_trailing_slash():
+    assert mk(dd_host="dd.corp/", dd_schema="http").dd_api_url == "http://dd.corp"
+    assert mk(dd_host="dd.corp/", dd_port=8443).dd_api_url == "https://dd.corp:8443"
+
+
+def test_public_url_whitespace_stripped_and_blank_defaults():
+    assert mk(public_url="  https://dojo.corp \n").dd_public_url == "https://dojo.corp"
+    assert mk(public_url="   ").dd_public_url == "http://dd:8080"

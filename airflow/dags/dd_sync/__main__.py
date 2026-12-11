@@ -11,10 +11,8 @@ import traceback
 from datetime import datetime, timezone
 from typing import Mapping, Optional, Sequence
 
-from .clickhouse import ClickHouseClient, FindingStore
+from .clients import build_clients
 from .config import Settings
-from .defectdojo import DefectDojoClient
-from .http import make_session
 from .sync import GuardError, run_full, run_incremental
 
 
@@ -29,9 +27,7 @@ def main(argv: Optional[Sequence[str]] = None, env: Optional[Mapping[str, str]] 
                         format="%(levelname)s %(name)s: %(message)s")
     try:
         s = Settings.from_env(env)
-        dd = DefectDojoClient.from_settings(s)
-        store = FindingStore(ClickHouseClient(s.ch_url, s.ch_user, s.ch_password,
-                                              make_session(s.ch_verify)))
+        dd, store = build_clients(s)
         run = run_incremental if args.mode == "incremental" else run_full
         result = run(s, dd, store, datetime.now(timezone.utc))
     except GuardError as e:
