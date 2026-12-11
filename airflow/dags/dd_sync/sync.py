@@ -47,11 +47,13 @@ class _Run:
         self.division_map = division_map
         self.fetched = 0
         self.written = 0
+        self.written_ids: Set[int] = set()
         self._unmapped: Dict[str, Set[int]] = {}
 
     def write(self, findings: Iterable[dict]) -> None:
         rows = [to_row(f, self.division_map, self.s.dd_public_url, self.now) for f in findings]
         for r in rows:
+            self.written_ids.add(r["finding_id"])
             if r["division"] == "":
                 self._unmapped.setdefault(r["product_suite"], set()).add(r["finding_id"])
         self.store.write(rows)
@@ -90,7 +92,13 @@ def _full(s: Settings, dd: DefectDojoClient, store: Store, now: datetime,
             "full sync saw %d non-duplicate findings but %d are live in ClickHouse "
             "(guard ratio %s); no tombstones written"
             % (len(seen_non_dup), live_at_start, s.guard_ratio))
-    gone = sorted(store.live_ids_synced_before(t0) - seen_all)
+    # Offset paging can skip a row when another is deleted mid-run, so every candidate is
+    # confirmed missing first. Any error other than 404 aborts before a tombstone is written.
+    candidates = sorted(store.live_ids_synced_before(t0) - seen_all)
+    gone = [fid for fid in candidates if not dd.finding_exists(fid)]
+    if len(gone) < len(candidates):
+        log.warning("%d findings missed by paging still exist in DefectDojo; not tombstoned",
+                    len(candidates) - len(gone))
     store.write([tombstone_row(fid, now) for fid in gone])
     return SyncResult("full", run.fetched, run.written, len(gone), unmapped, [])
 
@@ -104,19 +112,23 @@ def run_incremental(s: Settings, dd: DefectDojoClient, store: Store,
                                    mode="incremental->full")
 
     run = _Run(s, store, now, division_map)
-    since = newest - timedelta(minutes=s.overlap_minutes)
-    for page in dd.iter_finding_pages("-last_status_update"):
+    # A future-dated timestamp must not pin the watermark.
+    since = min(newest, now) - timedelta(minutes=s.overlap_minutes)
+    # Written only after paging succeeded: a partial write would raise the watermark past
+    # findings on pages that were never fetched.
+    changed: List[dict] = []
+    for page in dd.iter_finding_pages("-last_status_update,id"):
         run.fetched += len(page)
-        changed, stop = [], False
+        stop = False
         for f in page:
             ts = parse_ts(f.get("last_status_update"))
             if ts is not None and ts < since:
                 stop = True
             else:
                 changed.append(f)
-        run.write(changed)
         if stop:
             break
+    run.write(changed)
 
     # Product moves and suite->division mapping changes do not touch last_status_update.
     resynced: List[int] = []
@@ -129,9 +141,15 @@ def run_incremental(s: Settings, dd: DefectDojoClient, store: Store,
                 continue  # gone from DefectDojo: the full sync tombstones its findings
             suite = ptypes[products[pid][1]]
             if state[pid] != {(suite, division_map.get(suite, ""))}:
+                returned = 0
                 for page in dd.iter_finding_pages("id", product_id=pid):
                     run.fetched += len(page)
-                    run.write(page)
+                    returned += len(page)
+                    # Already written this run from fresh data: avoid same-synced_at ties.
+                    run.write([f for f in page if int(f["id"]) not in run.written_ids])
+                if returned == 0:
+                    log.warning("product %d re-sync returned no findings; its stored rows "
+                                "keep their old suite/division until the full sync", pid)
                 resynced.append(pid)
 
     return SyncResult("incremental", run.fetched, run.written, 0, run.report_unmapped(), resynced)

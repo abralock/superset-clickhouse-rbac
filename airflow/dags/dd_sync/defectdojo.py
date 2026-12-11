@@ -56,6 +56,18 @@ class DefectDojoClient:
             params["test__engagement__product"] = product_id
         return self._pages("/api/v2/findings/", params)
 
+    def finding_exists(self, finding_id: int) -> bool:
+        """True on 200, False on 404; anything else raises (callers must not guess)."""
+        resp = self.session.get("%s/api/v2/findings/%d/" % (self.base_url, int(finding_id)),
+                                timeout=TIMEOUT)
+        if resp.status_code == 404:
+            return False
+        resp.raise_for_status()
+        if resp.status_code != 200:
+            raise requests.HTTPError("unexpected HTTP %d for finding %d"
+                                     % (resp.status_code, finding_id), response=resp)
+        return True
+
     def products(self) -> Dict[int, Tuple[str, int]]:
         return {p["id"]: (p["name"], p["prod_type"])
                 for page in self._pages("/api/v2/products/", {}) for p in page}

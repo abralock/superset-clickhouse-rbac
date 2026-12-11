@@ -97,7 +97,7 @@ def test_incremental_writes_only_changes(fake_dd):
     assert result.written == 2
     reqs = finding_requests(fake_dd)
     assert [(r["query"]["o"], r["query"]["offset"]) for r in reqs] == [
-        ("-last_status_update", "0"), ("-last_status_update", "2")]
+        ("-last_status_update,id", "0"), ("-last_status_update,id", "2")]
 
 
 def test_incremental_null_timestamps_do_not_stop_paging(fake_dd):
@@ -298,3 +298,146 @@ def test_duplicate_flagged_later_is_hidden(fake_dd):
     run_incremental(settings(), client(fake_dd), store, NOW2)
 
     assert sorted(store.view_rows()) == [2, 3]
+
+
+# --- fix round 1 (R9-R11) -----------------------------------------------------------------
+
+def detail_requests(fake):
+    return [r["path"] for r in fake.requests
+            if r["path"].startswith("/api/v2/findings/") and r["path"] != "/api/v2/findings/"]
+
+
+def test_full_deletion_between_pages_not_tombstoned(fake_dd):
+    set_products(fake_dd, {9: 1})
+    fake_dd.findings = [finding(i, 9, 1, RECENT) for i in range(1, 11)]
+    store = FakeStore(DIVISIONS)
+    run_full(settings(page_size=3), client(fake_dd, 3), store, NOW1)
+
+    fake_dd.findings = [f for f in fake_dd.findings if f["id"] != 9]  # deleted before the run
+
+    start = fake_dd.pages_served
+
+    def delete_2_after_page_1(served):
+        if served == start + 1:
+            fake_dd.findings = [f for f in fake_dd.findings if f["id"] != 2]
+
+    fake_dd.after_page = delete_2_after_page_1
+    fake_dd.requests.clear()
+    result = run_full(settings(page_size=3), client(fake_dd, 3), store, NOW2)
+
+    # id 4 shifted from offset 3 to 2 and was never returned, but it still exists
+    assert result.tombstoned == 1
+    assert sorted(detail_requests(fake_dd)) == ["/api/v2/findings/4/", "/api/v2/findings/9/"]
+    assert 4 in store.view_rows()
+    assert 9 not in store.view_rows()
+
+    fake_dd.after_page = None
+    again = run_full(settings(page_size=3), client(fake_dd, 3), store, NOW3)
+    assert again.tombstoned == 1
+    assert sorted(store.view_rows()) == [1, 3, 4, 5, 6, 7, 8, 10]
+
+
+def test_full_confirmation_error_no_tombstones(fake_dd):
+    set_products(fake_dd, {9: 1})
+    fake_dd.findings = [finding(i, 9, 1, RECENT) for i in range(1, 11)]
+    store = FakeStore(DIVISIONS)
+    run_full(settings(), client(fake_dd), store, NOW1)
+    del fake_dd.findings[0]
+    fake_dd.status_on_detail = 500
+
+    with pytest.raises(requests.HTTPError):
+        run_full(settings(), client(fake_dd), store, NOW2)
+
+    assert [r for r in store.rows if r["is_deleted"]] == []
+    assert sorted(store.view_rows()) == list(range(1, 11))
+
+
+def test_incremental_error_midway_writes_nothing(fake_dd):
+    set_products(fake_dd, {9: 1})
+    store = FakeStore(DIVISIONS)
+    seed_store(store, [finding(9999, 9, 1, "2026-12-10T09:00:00Z")], NOW1)
+    before = store.max_last_status_update()
+    fake_dd.findings = [finding(i, 9, 1, ts(i)) for i in range(1, 6)]
+    fake_dd.fail_after_pages = 1
+    fake_dd.status_on_fail = 500
+
+    with pytest.raises(requests.HTTPError):
+        run_incremental(settings(page_size=2), client(fake_dd, 2), store, NOW2)
+
+    assert store.max_last_status_update() == before
+    assert len(store.rows) == 1
+
+
+def test_incremental_future_timestamp_does_not_pin_watermark(fake_dd):
+    set_products(fake_dd, {9: 1})
+    store = FakeStore(DIVISIONS)
+    seed_store(store, [finding(9999, 9, 1, "2027-06-01T00:00:00Z")], NOW1)  # clock skew
+    fake_dd.findings = [finding(1, 9, 1, "2026-12-11T02:50:00Z"),  # NOW2 - 25 min
+                        finding(2, 9, 1, "2026-12-11T02:40:00Z")]  # NOW2 - 35 min
+
+    result = run_incremental(settings(), client(fake_dd), store, NOW2)
+
+    assert result.written == 1
+    assert 1 in store.view_rows() and 2 not in store.view_rows()
+
+
+def test_resync_skips_ids_written_this_run(fake_dd):
+    set_products(fake_dd, {7: 1, 8: 2})
+    fake_dd.findings = ([finding(i, 7, 1, OLD) for i in (1, 2)]
+                        + [finding(3, 7, 1, RECENT), finding(4, 8, 2, RECENT)])
+    store = FakeStore(DIVISIONS)
+    run_full(settings(), client(fake_dd), store, NOW1)
+
+    move_product(fake_dd, 7, 2)
+    result = run_incremental(settings(), client(fake_dd), store, NOW2)
+
+    assert result.resynced_products == [7]
+    this_run = [r["finding_id"] for r in store.rows if r["synced_at"].startswith("2026-12-11 03:15")]
+    assert sorted(this_run) == [1, 2, 3, 4]  # 3 written once, by the incremental pass
+    assert {r["division"] for r in store.view_rows().values() if r["product_id"] == 7} == {"retail"}
+
+
+def test_resync_returning_nothing_warns(fake_dd, caplog):
+    set_products(fake_dd, {7: 2, 8: 2})
+    store = FakeStore(DIVISIONS)
+    seed_store(store, [finding(1, 7, 1, OLD)], NOW1)  # stored as gateway/payments
+    fake_dd.findings = [finding(4, 8, 2, RECENT)]  # product 7 now has no findings in DD
+
+    with caplog.at_level(logging.WARNING, logger="dd_sync"):
+        result = run_incremental(settings(), client(fake_dd), store, NOW2)
+
+    assert result.resynced_products == [7]
+    msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(msgs) == 1 and "product 7" in msgs[0]
+
+
+def test_product_missing_from_defectdojo_skipped(fake_dd):
+    set_products(fake_dd, {9: 1})
+    store = FakeStore(DIVISIONS)
+    seed_store(store, [finding(1, 50, 1, OLD)], NOW1)  # product 50 deleted in DD
+    fake_dd.findings = [finding(2, 9, 1, RECENT)]
+
+    result = run_incremental(settings(), client(fake_dd), store, NOW2)
+
+    assert result.resynced_products == []
+    assert not [r for r in finding_requests(fake_dd) if "test__engagement__product" in r["query"]]
+    assert 1 in store.view_rows()
+
+
+def test_resync_failure_propagates_and_retries_next_run(fake_dd):
+    set_products(fake_dd, {7: 2, 8: 2})
+    store = FakeStore(DIVISIONS)
+    seed_store(store, [finding(i, 7, 1, OLD) for i in (1, 2)]  # stored as payments
+               + [finding(4, 8, 2, RECENT)], NOW1)
+    fake_dd.findings = [finding(i, 7, 2, OLD) for i in (1, 2)] + [finding(4, 8, 2, RECENT)]
+    fake_dd.fail_after_pages = 1  # the incremental page succeeds, the re-sync page fails
+    fake_dd.status_on_fail = 500
+
+    with pytest.raises(requests.HTTPError):
+        run_incremental(settings(), client(fake_dd), store, NOW2)
+    assert {store.view_rows()[i]["division"] for i in (1, 2)} == {"payments"}
+
+    fake_dd.fail_after_pages = None
+    result = run_incremental(settings(), client(fake_dd), store, NOW3)
+    assert result.resynced_products == [7]
+    assert {store.view_rows()[i]["division"] for i in (1, 2)} == {"retail"}

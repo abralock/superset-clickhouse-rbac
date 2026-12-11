@@ -111,3 +111,38 @@ def test_products_and_product_types_paginated(fake_dd):
     c = client(fake_dd, page_size=3)
     assert c.products() == {i: ("p%d" % i, i % 3 + 1) for i in range(1, 8)}
     assert c.product_types() == {1: "t1", 2: "t2", 3: "t3"}
+
+
+def test_comma_ordering_breaks_ties_by_id(fake_dd):
+    fs = make_findings(4)
+    for f in fs:
+        f["last_status_update"] = "2026-12-02T09:00:00Z"
+    fs[2]["last_status_update"] = None
+    fake_dd.findings = list(reversed(fs))
+    pages = client(fake_dd, page_size=2).iter_finding_pages("-last_status_update,id")
+    assert [f["id"] for p in pages for f in p] == [3, 1, 2, 4]
+    assert finding_requests(fake_dd)[0]["query"]["o"] == "-last_status_update,id"
+
+
+def test_finding_exists_200_and_404(fake_dd):
+    fake_dd.findings = make_findings(2)
+    c = client(fake_dd)
+    assert c.finding_exists(2) is True
+    assert c.finding_exists(3) is False
+    detail = [r for r in fake_dd.requests if r["path"].startswith("/api/v2/findings/")]
+    assert [r["path"] for r in detail] == ["/api/v2/findings/2/", "/api/v2/findings/3/"]
+    assert all(r["headers"]["Authorization"] == "Token abc" for r in detail)
+
+
+def test_finding_exists_5xx_raises(fake_dd):
+    fake_dd.findings = make_findings(1)
+    fake_dd.status_on_detail = 500
+    with pytest.raises(requests.HTTPError):
+        client(fake_dd).finding_exists(1)
+    assert len([r for r in fake_dd.requests if r["path"] == "/api/v2/findings/1/"]) == 4  # retried
+
+
+def test_finding_exists_401_raises(fake_dd):
+    fake_dd.findings = make_findings(1)
+    with pytest.raises(requests.HTTPError):
+        client(fake_dd, token="wrong").finding_exists(1)
