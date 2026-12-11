@@ -1,0 +1,304 @@
+"""End-to-end: real DefectDojo 2.40.3 -> dd_sync -> ClickHouse view -> Superset RLS.
+
+Needs the stack + DefectDojo up, seeded and fully synced (make defectdojo-up
+defectdojo-seed sync-full rbac). Every test restores what it changed in `finally` and
+re-syncs, so the file can run repeatedly, in any order, on the same stack. Targets are
+picked from the view at run time, never by hard-coded id.
+
+Tests 1-4 follow the plan's order; the last three pin DefectDojo behaviour the sync
+relies on (ordering, duplicate -> last_status_update, 404 for invisible findings).
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+import uuid
+from datetime import date, datetime
+from pathlib import Path
+
+import pytest
+
+from ch import ADMIN, ch_insert, ch_query
+from dd import dd_admin, dd_login, run_sync, store
+from dd_sync.sync import GuardError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "superset"))
+os.environ.setdefault("SUPERSET_URL", "http://superset:8088")
+import verify_rls  # noqa: E402
+
+VIEW = "security.repo_scan_results"
+TABLE = "security.defectdojo_findings"
+SS_PASSWORD = verify_rls.PASSWORD
+FP_CHART = "Marked false positive (last 30 days)"
+# The anti-goal check from spec section 7: these settings must not let a stale row through.
+FINAL_SETTINGS = "SETTINGS optimize_move_to_prewhere_if_final=1, use_skip_indexes_if_final=1"
+
+
+# ---------------------------------------------------------------- helpers
+
+@pytest.fixture(scope="module")
+def dd():
+    return dd_admin()
+
+
+@pytest.fixture(scope="module")
+def ss_admin():
+    return verify_rls.login(os.environ.get("SUPERSET_ADMIN_USER", "admin"),
+                            os.environ["SUPERSET_ADMIN_PASSWORD"])
+
+
+@pytest.fixture(scope="module")
+def ds_id(ss_admin):
+    return verify_rls.dataset_id(ss_admin)
+
+
+@pytest.fixture(scope="module")
+def ptypes(dd):
+    return {t["name"]: t["id"] for t in dd.list("product_types/")}
+
+
+def one(sql: str):
+    rows = ch_query(sql)
+    assert rows, sql
+    return rows[0]
+
+
+def superset_query(username, ds_id, columns, metrics=("count",), filters=(), where=""):
+    s = verify_rls.login(username, SS_PASSWORD)
+    body = {
+        "datasource": {"id": ds_id, "type": "table"}, "force": True,
+        "queries": [{"columns": list(columns), "metrics": list(metrics), "row_limit": 10000,
+                     "orderby": [], "filters": list(filters), "extras": {"where": where},
+                     "is_timeseries": False}],
+        "result_format": "json", "result_type": "full",
+    }
+    r = s.post(f"{verify_rls.BASE}/api/v1/chart/data", json=body)
+    r.raise_for_status()
+    return r.json()["result"][0]["data"]
+
+
+def chart_filters(ss_admin, name):
+    """The saved chart's adhoc filters as chart-data (filters, extra WHERE)."""
+    slug = verify_rls.CONFIG["dashboard"]["slug"]
+    r = ss_admin.get(f"{verify_rls.BASE}/api/v1/dashboard/{slug}/charts")
+    r.raise_for_status()
+    chart = next(c for c in r.json()["result"] if c["slice_name"] == name)
+    filters, where = [], []
+    for f in chart["form_data"].get("adhoc_filters", []):
+        if f["expressionType"] == "SQL":
+            where.append("(%s)" % f["sqlExpression"])
+        elif f["operator"] != "TEMPORAL_RANGE":
+            filters.append({"col": f["subject"], "op": f["operator"], "val": f["comparator"]})
+    return filters, " AND ".join(where)
+
+
+def fp_kpi(ss_admin, ds_id, username):
+    filters, where = chart_filters(ss_admin, FP_CHART)
+    assert {"col": "status", "op": "==", "val": "false_positive"} in filters
+    rows = superset_query(username, ds_id, [], ["count"], filters, where)
+    return int(rows[0]["count"]) if rows else 0
+
+
+def view_row(fid):
+    return ch_query("SELECT status, division, count() OVER () AS n FROM %s WHERE finding_id=%d"
+                    % (VIEW, fid))
+
+
+def throwaway_finding(dd, ptypes, suite="gateway"):
+    """A fresh finding on an existing payments Test, so destructive tests never touch seed data."""
+    test = dd.get_json("tests/", engagement__product__prod_type=ptypes[suite], limit=1)["results"][0]
+    f = dd.post_json("findings/", {
+        "test": test["id"], "found_by": [test["test_type"]],
+        "title": "e2e throwaway %s" % uuid.uuid4().hex[:8], "severity": "Low",
+        "numerical_severity": "S3", "date": date.today().isoformat(),
+        "description": "Created and deleted by tests/integration/test_e2e_sync.py",
+        "active": True, "verified": True})
+    return f["id"]
+
+
+def delete_finding(dd, fid):
+    dd.call("DELETE", "findings/%d/" % fid, ok=(404,))
+    assert dd.call("GET", "findings/%d/" % fid, ok=(404,)).status_code == 404
+
+
+def dead_count():
+    """Findings whose latest version is a tombstone (deleted or duplicate)."""
+    return one("SELECT countIf(d = 1) AS c FROM (SELECT argMax(is_deleted, synced_at) AS d "
+               "FROM %s GROUP BY finding_id)" % TABLE)["c"]
+
+
+def lsu(dd, fid):
+    return datetime.fromisoformat(
+        dd.get_json("findings/%d/" % fid)["last_status_update"].replace("Z", "+00:00"))
+
+
+# ---------------------------------------------------------------- 1-5 (plan order)
+
+def test_false_positive_flow(dd, ss_admin, ds_id):
+    fid = one("SELECT finding_id FROM %s WHERE division='payments' AND status='open' "
+              "ORDER BY finding_id LIMIT 1" % VIEW)["finding_id"]
+    orig = dd.get_json("findings/%d/" % fid)
+    before = fp_kpi(ss_admin, ds_id, "payments_manager")
+    try:
+        dd.patch("findings/%d/" % fid, {"false_p": True, "active": False, "verified": False})
+        run_sync("incremental")
+
+        rows = view_row(fid)
+        assert len(rows) == 1 and rows[0]["n"] == 1, rows
+        assert rows[0]["status"] == "false_positive"
+        after = fp_kpi(ss_admin, ds_id, "payments_manager")
+        assert after >= 1
+        assert after == before + 1, (before, after)
+    finally:
+        dd.patch("findings/%d/" % fid, {k: orig[k] for k in ("active", "verified", "false_p")})
+        run_sync("incremental")
+        assert [r["status"] for r in view_row(fid)] == ["open"]
+
+
+def test_moved_product_leaves_old_division(dd, ptypes, ds_id):
+    pid = one("SELECT product_id, count() AS c FROM %s WHERE product_suite='gateway' "
+              "GROUP BY product_id ORDER BY c DESC, product_id LIMIT 1" % VIEW)["product_id"]
+    product = dd.get_json("products/%d/" % pid)
+    assert product["prod_type"] == ptypes["gateway"]
+    by_product = [{"col": "product", "op": "==", "val": product["name"]}]
+    try:
+        dd.patch("products/%d/" % pid, {"prod_type": ptypes["storefront"]})
+        result = run_sync("incremental", overlap_minutes=0)
+        assert pid in result.resynced_products
+
+        stale = one("SELECT count() AS c FROM %s WHERE product_id=%d AND division='payments' %s"
+                    % (VIEW, pid, FINAL_SETTINGS))["c"]
+        moved = one("SELECT count() AS c FROM %s WHERE product_id=%d AND division='retail' %s"
+                    % (VIEW, pid, FINAL_SETTINGS))["c"]
+        assert stale == 0
+        assert moved > 0
+
+        assert superset_query("payments_manager", ds_id, ["division"], filters=by_product) == []
+        retail = superset_query("retail_manager", ds_id, ["division"], filters=by_product)
+        assert [r["division"] for r in retail] == ["retail"]
+        assert int(retail[0]["count"]) == moved
+    finally:
+        dd.patch("products/%d/" % pid, {"prod_type": ptypes["gateway"]})
+        run_sync("incremental", overlap_minutes=0)
+        back = ch_query("SELECT DISTINCT division, product_suite FROM %s WHERE product_id=%d"
+                        % (VIEW, pid))
+        assert back == [{"division": "payments", "product_suite": "gateway"}]
+
+
+def _set_suite_division(suite, division):
+    ch_query("ALTER TABLE security.product_suites DELETE WHERE product_suite='%s' "
+             "SETTINGS mutations_sync=2" % suite)
+    ch_insert("security.product_suites", [{"division": division, "product_suite": suite}],
+              user=ADMIN)
+
+
+def test_mapping_change():
+    assert ch_query("SELECT division FROM security.product_suites "
+                    "WHERE product_suite='loyalty'") == [{"division": "retail"}]
+    try:
+        _set_suite_division("loyalty", "data")
+        result = run_sync("incremental", overlap_minutes=0)
+        assert result.resynced_products  # the mapping change, not the overlap, moved them
+        rows = ch_query("SELECT division, count() AS c FROM %s WHERE product_suite='loyalty' "
+                        "GROUP BY division" % VIEW)
+        assert [r["division"] for r in rows] == ["data"] and rows[0]["c"] > 0, rows
+    finally:
+        _set_suite_division("loyalty", "retail")
+        run_sync("incremental", overlap_minutes=0)
+        assert [r["division"] for r in ch_query(
+            "SELECT DISTINCT division FROM %s WHERE product_suite='loyalty'" % VIEW)] == ["retail"]
+
+
+def test_deleted_finding_tombstoned(dd, ptypes):
+    fid = throwaway_finding(dd, ptypes)
+    deleted = False
+    try:
+        run_sync("incremental")
+        assert len(view_row(fid)) == 1
+
+        delete_finding(dd, fid)
+        deleted = True
+        result = run_sync("full")
+        assert result.tombstoned >= 1
+        assert view_row(fid) == []
+    finally:
+        if not deleted:
+            delete_finding(dd, fid)
+            run_sync("full")
+
+
+def global_roles(dd, uid):
+    # Filtered client-side too: a server that ignored `user=` must not make us touch others.
+    return [g for g in dd.list("global_roles/", user=uid) if g["user"] == uid]
+
+
+def test_guard_on_reduced_permissions(dd, ptypes):
+    name = os.environ["DD_SYNC_USER"]
+    user = next(u for u in dd.list("users/", username=name) if u["username"] == name)
+    roles = {r["name"]: r["id"] for r in dd.list("roles/")}
+    st = store()
+    live = st.live_count()
+    tombs = dead_count()
+    member = None
+    try:
+        for g in global_roles(dd, user["id"]):
+            dd.call("DELETE", "global_roles/%d/" % g["id"])
+        member = dd.post_json("product_type_members/", {
+            "user": user["id"], "product_type": ptypes["gateway"], "role": roles["Reader"]})
+
+        with pytest.raises(GuardError):
+            run_sync("full")
+        assert st.live_count() == live
+        assert dead_count() == tombs  # no new tombstones
+    finally:
+        if not global_roles(dd, user["id"]):
+            dd.post_json("global_roles/", {"user": user["id"], "role": roles["Reader"]})
+        if member is not None:
+            dd.call("DELETE", "product_type_members/%d/" % member["id"], ok=(404,))
+        run_sync("full")
+        assert st.live_count() == live
+
+
+# ---------------------------------------------------------------- DefectDojo behaviour pins
+
+def test_ordering_last_status_update_desc_then_id():
+    """(a) `o=-last_status_update,id` is a valid ordering and DefectDojo applies it."""
+    s = dd_login(os.environ["DD_SYNC_USER"], os.environ["DD_SYNC_PASSWORD"])
+    bogus = s.call("GET", "findings/", ok=(400,), params={"o": "no_such_field", "limit": 1})
+    assert bogus.status_code == 400  # unknown orderings are rejected, not silently ignored
+    body = s.get_json("findings/", o="-last_status_update,id", limit=500)
+    keys = [(datetime.fromisoformat(f["last_status_update"].replace("Z", "+00:00")), f["id"])
+            for f in body["results"]]
+    assert len(keys) == min(500, body["count"])
+    assert keys == sorted(keys, key=lambda k: (-k[0].timestamp(), k[1]))
+
+
+def test_duplicate_updates_last_status_update(dd, ptypes):
+    """(b) Marking a finding duplicate bumps last_status_update, so incremental sees it."""
+    fid = throwaway_finding(dd, ptypes)
+    try:
+        run_sync("incremental")
+        assert len(view_row(fid)) == 1
+        t1 = lsu(dd, fid)
+        time.sleep(1.1)
+        dd.patch("findings/%d/" % fid, {"duplicate": True, "active": False, "verified": False})
+        assert dd.get_json("findings/%d/" % fid)["duplicate"] is True
+        assert lsu(dd, fid) > t1
+        run_sync("incremental")
+        assert view_row(fid) == []  # duplicate -> tombstone
+    finally:
+        delete_finding(dd, fid)
+        run_sync("full")
+
+
+def test_invisible_finding_is_404(dd, ptypes):
+    """(c) A finding the caller cannot see is 404 (so finding_exists() must use dd_sync's
+    global Reader token, or a permission gap would look like a deletion)."""
+    pm = dd_login("payments_manager", os.environ["DD_DEMO_USER_PASSWORD"])
+    retail = dd.get_json("findings/", test__engagement__product__prod_type=ptypes["storefront"],
+                         limit=1)["results"][0]["id"]
+    gateway = dd.get_json("findings/", test__engagement__product__prod_type=ptypes["gateway"],
+                          limit=1)["results"][0]["id"]
+    assert pm.call("GET", "findings/%d/" % retail, ok=(403, 404)).status_code == 404
+    assert pm.call("GET", "findings/%d/" % gateway).status_code == 200
