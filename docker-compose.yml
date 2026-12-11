@@ -84,6 +84,19 @@ services:
       interval: 10s
       retries: 30
 
+  dd-sync:
+    <<: *superset
+    entrypoint: ["/app/.venv/bin/python", "-m", "dd_sync"]
+    volumes:
+      - ./airflow/dags:/opt/dd/dags:ro
+    environment:
+      PYTHONPATH: /opt/dd/dags
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    profiles: ["sync"]
+    restart: "no"
+
 volumes:
   postgres_data:
   clickhouse_data:
