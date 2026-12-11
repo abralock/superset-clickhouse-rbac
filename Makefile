@@ -7,7 +7,7 @@ TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v triv
             -v $(CURDIR):/src:ro aquasec/trivy:0.77.0
 
 .PHONY: up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-repo logs save sync sync-full \
-        defectdojo-up defectdojo-seed defectdojo-down
+        defectdojo-up defectdojo-seed defectdojo-down airflow-demo dag-check
 
 # Dev/CI-only DefectDojo 2.40.3 (never in IMAGES, scan or save).
 DDCOMPOSE   := docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo
@@ -91,3 +91,11 @@ defectdojo-seed:      ## Dev only: idempotent mock data + users in DefectDojo
 
 defectdojo-down:      ## Dev only: stop DefectDojo, keep its data
 	$(DDCOMPOSE) down $(DD_SERVICES)
+
+AFCOMPOSE := docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow
+
+airflow-demo: .env    ## Dev Airflow 2.10 with the sync DAGs (http://localhost:$${AIRFLOW_PORT:-8082}, admin / AIRFLOW_ADMIN_PASSWORD)
+	$(AFCOMPOSE) up -d airflow
+
+dag-check:            ## Parse the DAGs in the real Airflow 2.10.5 image
+	docker run --rm -v $(CURDIR)/airflow/dags:/opt/airflow/dags:ro apache/airflow:2.10.5 bash -c "airflow db migrate >/dev/null 2>&1 && python -c \"from airflow.models import DagBag; d=DagBag('/opt/airflow/dags', include_examples=False); assert not d.import_errors, d.import_errors; assert {'defectdojo_sync_incremental','defectdojo_sync_full'} <= set(d.dag_ids), d.dag_ids; print('dag-check OK')\""

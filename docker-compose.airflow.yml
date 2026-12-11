@@ -1,0 +1,19 @@
+# DEV/CI ONLY: Airflow 2.10 running the DefectDojo sync DAGs against this stack.
+# Production uses the corporate Airflow: copy airflow/dags/ there and create the
+# connections defectdojo_api + clickhouse_scans and Variable defectdojo_public_url.
+#   make airflow-demo   (UI: http://localhost:${AIRFLOW_PORT:-8082}, user admin)
+services:
+  airflow:
+    image: apache/airflow:2.10.5
+    profiles: ["airflow"]
+    command: standalone
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8082}:8080"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+      AIRFLOW_CONN_DEFECTDOJO_API: '{"conn_type":"http","host":"${DD_API_URL:-http://defectdojo-nginx:8080}","login":"${DD_SYNC_USER}","password":"${DD_SYNC_PASSWORD}"}'
+      AIRFLOW_CONN_CLICKHOUSE_SCANS: '{"conn_type":"http","host":"http://clickhouse:8123","login":"${CLICKHOUSE_SYNC_USER}","password":"${CLICKHOUSE_SYNC_PASSWORD}"}'
+      AIRFLOW_VAR_DEFECTDOJO_PUBLIC_URL: ${DD_PUBLIC_URL:-http://localhost:8080}

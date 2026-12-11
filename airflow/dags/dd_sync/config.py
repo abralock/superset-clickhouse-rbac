@@ -56,3 +56,51 @@ class Settings:
             ch_verify=_verify(env.get("CLICKHOUSE_VERIFY")),
             guard_ratio=float(env.get("DD_SYNC_GUARD_RATIO") or 0.8),
         )
+
+
+def _conn_url(host: Optional[str], schema: Optional[str], port: Optional[int]) -> str:
+    """Airflow connection fields -> base URL. Scheme comes from host, else schema, else https."""
+    host = (host or "").strip()
+    if not host:
+        raise ValueError("connection has no host")
+    if "://" not in host:
+        host = "%s://%s" % ((schema or "").strip() or "https", host)
+    if port:
+        scheme, rest = host.split("://", 1)
+        if ":" not in rest.split("/", 1)[0]:
+            head, sep, tail = rest.partition("/")
+            host = "%s://%s:%d%s%s" % (scheme, head, int(port), sep, tail)
+    return host.rstrip("/")
+
+
+def _extra_verify(extra: Optional[Mapping[str, object]]) -> Verify:
+    v = (extra or {}).get("verify", True)
+    if isinstance(v, str):
+        return _verify(v)
+    return v if isinstance(v, bool) else True
+
+
+def settings_from_conn_values(
+    dd_host: Optional[str], dd_schema: Optional[str], dd_port: Optional[int],
+    dd_login: Optional[str], dd_password: Optional[str], dd_extra: Optional[Mapping[str, object]],
+    ch_host: Optional[str], ch_schema: Optional[str], ch_port: Optional[int],
+    ch_login: Optional[str], ch_password: Optional[str], ch_extra: Optional[Mapping[str, object]],
+    public_url: Optional[str] = None,
+) -> Settings:
+    """Pure mapping of Airflow connection fields to Settings (no Airflow imports)."""
+    api_url = _conn_url(dd_host, dd_schema, dd_port)
+    if dd_login:
+        token, user, password = None, dd_login, dd_password or None
+        if not password:
+            raise ValueError("defectdojo_api: login set but password empty")
+    else:
+        token, user, password = (dd_password or None), None, None
+        if not token:
+            raise ValueError("defectdojo_api: empty login and password (token)")
+    return Settings(
+        dd_api_url=api_url, dd_token=token, dd_user=user, dd_password=password,
+        dd_public_url=(public_url or "").strip() or api_url,
+        ch_url=_conn_url(ch_host, ch_schema, ch_port),
+        ch_user=ch_login or "", ch_password=ch_password or "",
+        dd_verify=_extra_verify(dd_extra), ch_verify=_extra_verify(ch_extra),
+    )
