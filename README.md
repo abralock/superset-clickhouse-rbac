@@ -91,7 +91,8 @@ Prerequisite: the quick start above has run.
    ![Finding after the change](docs/images/defectdojo-demo/04-defectdojo-after-false-positive.png)
 4. **Run `make sync`** (or wait for the 15-minute schedule) and reload the dashboard. Open findings drop
    by one (159 to 158) and **Marked false positive (last 30 days)** goes up by one (11 to 12); the finding
-   leaves the table. Superset caches chart results for 5 minutes, so a chart can lag briefly.
+   leaves the table. Superset caches chart results for 5 minutes, so a chart can lag briefly
+   (dashboard **⋯ → Refresh dashboard** forces fresh results).
    ![Dashboard after the sync](docs/images/defectdojo-demo/05-superset-kpi-after-sync.png)
 5. **As `retail_manager`, open the same finding URL** in DefectDojo: it answers *403 Forbidden*. DefectDojo
    permissions line up with the Superset divisions.
@@ -152,7 +153,8 @@ clickhouse/initdb/    product_suites, read-only user, demo suite mapping
 clickhouse/migrations/ idempotent DefectDojo layout (table, view, sync user)
 airflow/dags/         sync DAGs + dd_sync package (also the CLI behind make sync)
 defectdojo/seed.py    mock data for a (test) DefectDojo
-docker-compose.defectdojo.yml, docker-compose.airflow.yml   dev/CI only, not shipped
+docker-compose.defectdojo.yml, docker-compose.airflow.yml   dev/CI only (their images are not shipped;
+                      the files are included for reference/testing)
 superset/             rbac.yaml, setup_rbac.py, verify_rls.py
 .github/workflows/    ci.yml (scan gate + e2e RLS test), release.yml (ghcr.io + air-gap bundle)
 ```

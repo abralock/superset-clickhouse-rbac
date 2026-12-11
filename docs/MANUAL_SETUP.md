@@ -276,10 +276,15 @@ INSERT INTO security.product_suites (division, product_suite) VALUES
 A suite without a row gets `division = ''` and is visible only to `Admin`/`Sec_Leadership` (the sync logs
 `WARNING unmapped product suites`). Change a mapping later with `ALTER TABLE security.product_suites DELETE
 WHERE product_suite = '...' SETTINGS mutations_sync = 2;` then `INSERT`; the next incremental sync moves the rows.
+Keep **one division per suite**: while a suite has rows naming two divisions (an `INSERT` before the `DELETE`), the
+sync fails closed (its findings get `division = ''`, leadership only) and logs `ERROR product suite '...' maps to
+more than one division`. Delete the wrong row to fix it.
 
 ### 3. Airflow: DAGs, connections and the DefectDojo service user
 
-1. Copy `airflow/dags/` (`defectdojo_clickhouse_sync.py` and `dd_sync/`) into the DAG folder.
+1. Copy `airflow/dags/` (`defectdojo_clickhouse_sync.py`, `dd_sync/` and the hidden file `.airflowignore`) into
+   the DAG folder. `.airflowignore` lists `dd_sync/`, so Airflow never parses the package modules as DAG files
+   (without it they show up as DAG import errors when `dag_discovery_safe_mode` is off).
 2. In **DefectDojo**, create a service user and give it the **global role Reader, granted directly to the
    user (not through a group)**. Create an API v2 token for it (User profile, API v2 key).
    Without the direct global role, findings of Products the user cannot see (including deleted Products) are
@@ -288,7 +293,7 @@ WHERE product_suite = '...' SETTINGS mutations_sync = 2;` then `INSERT`; the nex
 
 | Name | Type | Content |
 |---|---|---|
-| `defectdojo_api` | HTTP | host = DefectDojo URL as the workers reach it (with `https://`); login empty; password = the API token; extra `{"verify": "/path/ca.pem"}` if you use a corporate CA |
+| `defectdojo_api` | HTTP | host = DefectDojo URL as the workers reach it (with `https://`); login empty; password = the API token; extra `{"verify": "/path/ca.pem"}` if you use a corporate CA; optional extra `"guard_ratio"` (deletion guard, default 0.8, in (0, 1]) |
 | `clickhouse_scans` | HTTP | ClickHouse HTTP endpoint (port 8123, or 8443 with TLS), login `dd_sync`, its password |
 
    and, if managers open DefectDojo under a different URL than the workers use, the Variable
@@ -339,8 +344,11 @@ see AGENTS.md §9.
    "Marked false positive (last 30 days)": `COUNT(*)` with `status = 'false_positive'` and `last_status_update`
    in the last 30 days.
 
-Known behaviour: with HTML rendering on, a finding title that contains HTML is shown as sanitised HTML
-(a title could still contain a link). Turning rendering off would also kill the review link.
+Known behaviour (accepted risk, AGENTS.md §8): HTML rendering applies to **every** column of the table, not only
+the link. `title`, `product` (Product name), `repo` (Engagement name) and `defect_type` (Test type name) come from
+DefectDojo, where users with Writer rights (and imported scanner reports) control them. The sanitiser removes
+scripts and event handlers, but `<a href>` links and `<img src>` images survive, so such a user can show a link
+or a remote image to every viewer of that division. Turning rendering off would also kill the review link.
 
 ### 6. Test again
 
