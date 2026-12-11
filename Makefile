@@ -37,7 +37,7 @@ test-unit:            ## Unit tests on Python 3.8 (no stack needed)
 	docker run --rm -v $(CURDIR):/src -w /src python:3.8-slim-bookworm sh -c "pip install -q 'pytest<9' requests && pytest -q tests/unit"
 
 test-integration:     ## Integration tests (T=path to limit), needs the stack up
-	$(TESTPY) sh -c "pip install -q pytest requests pyyaml clickhouse-connect && pytest -q tests/integration $(T)"
+	$(TESTPY) sh -c "pip install -q pytest requests pyyaml clickhouse-connect && pytest -q $(or $(T),tests/integration)"
 
 rbac:                 ## Apply superset/rbac.yaml incl. demo users and dashboard
 	$(COMPOSE) exec -T superset python /app/rbac/setup_rbac.py

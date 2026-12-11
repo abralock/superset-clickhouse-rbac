@@ -43,13 +43,31 @@ def raw_rows(session, ds_id, columns):
     return r.json()["result"][0]["data"]
 
 
-def test_findings_table_links_scoped(ds_id):
-    s = verify_rls.login("payments_manager", PASSWORD)
-    rows = raw_rows(s, ds_id, ["finding_link", "product_suite"])
-    assert rows, "payments_manager sees no rows (run make sync-full)"
-    assert {r["product_suite"] for r in rows} <= {"gateway", "billing", "fraud"}
-    for r in rows:
+SUITES = {"payments": {"gateway", "billing", "fraud"}, "retail": {"storefront", "loyalty"}}
+
+
+def manager_rows(ds_id, division):
+    s = verify_rls.login("%s_manager" % division, PASSWORD)
+    rows = raw_rows(s, ds_id, ["finding_id", "division", "product_suite", "finding_link"])
+    assert rows, "%s_manager sees no rows (run make sync-full)" % division
+    assert len(rows) < 1000, "row_limit reached: the scoping checks would be partial"
+    return rows
+
+
+@pytest.mark.parametrize("division", sorted(SUITES))
+def test_findings_table_links_scoped(ds_id, division):
+    for r in manager_rows(ds_id, division):
+        assert r["division"] == division, r
+        assert r["product_suite"] in SUITES[division], r
         assert LINK_RE.match(r["finding_link"]), r["finding_link"]
+        # the link points at this row's own finding
+        assert r["finding_link"].endswith(">#%d</a>" % r["finding_id"]), r
+
+
+def test_managers_see_disjoint_findings(ds_id):
+    payments = {r["finding_id"] for r in manager_rows(ds_id, "payments")}
+    retail = {r["finding_id"] for r in manager_rows(ds_id, "retail")}
+    assert payments.isdisjoint(retail), sorted(payments & retail)[:10]
 
 
 def test_unassigned_sees_no_links(ds_id):
