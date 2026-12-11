@@ -1,7 +1,9 @@
 # Repo Scan Dashboard: Superset 6.1 + ClickHouse with division RLS
 
-A Superset dashboard of repository scan findings stored in ClickHouse, for an
-air-gapped corporate network. Each of the 5 divisions only sees the product
+A Superset dashboard of repository scan findings, for an air-gapped corporate
+network. The findings live in **DefectDojo**; a sync (Airflow DAG) copies them into
+ClickHouse, and every finding on the dashboard links back to its DefectDojo page,
+where a manager can triage it (for example mark it false positive). Each of the 5 divisions only sees the product
 suites it owns. This is enforced with Superset **Row Level Security** and
 checked end to end by `make verify`.
 
@@ -16,12 +18,15 @@ HIGH/CRITICAL** findings in every image, checked on every build.
 > troubleshooting. It is also inside the image at `/app/docs/AGENTS.md`.
 
 ```
- scanners ─► ClickHouse (security.repo_scan_results)
-                 ▲  read-only user superset_ro
-                 │
-           Superset 6.1 ──► RLS adds  WHERE (1=0 OR division='payments') ...
-                 │                    per logged-in user's roles
-           Postgres (metadata) · Valkey (cache)
+ scanners ─► DefectDojo 2.40 ──► Airflow 2.10 DAG (every 15 min + nightly full) ──► ClickHouse
+                                                              security.defectdojo_findings
+                                          view security.repo_scan_results  ◄─ read-only user superset_ro
+                                                                   │
+                                     Superset 6.1 ──► RLS adds  WHERE (1=0 OR division='payments') ...
+                                          │                     per logged-in user's roles
+                                     Postgres (metadata) · Valkey (cache)
+
+ Dashboard link ──► <DefectDojo>/finding/<id>  (manager marks false positive; next sync updates the dashboard)
 ```
 
 ## Images (ghcr.io, amd64 + arm64)
@@ -36,11 +41,24 @@ HIGH/CRITICAL** findings in every image, checked on every build.
 ## Quick start (local)
 
 ```bash
-make up       # start everything on http://localhost:8088 (builds images if needed)
-make rbac     # database, dataset, roles, RLS rules, dashboard, demo users
-make verify   # logs in as every demo user and checks the rows they get
+make up migrate defectdojo-up defectdojo-seed sync-full rbac verify
 make scan     # vulnerability + secret/misconfig gate (Trivy)
 ```
+
+| Target | What it does |
+|---|---|
+| `make up` | start Superset, ClickHouse, Postgres, Valkey on http://localhost:8088 (builds images if needed) |
+| `make migrate` | apply the idempotent ClickHouse migration (a fresh volume already has it) |
+| `make defectdojo-up` | **dev only:** DefectDojo 2.40.3 on http://localhost:8080. Waits for the initializer, then the API: the first start takes several minutes, and the images are amd64-only (slow under emulation on Apple Silicon) |
+| `make defectdojo-seed` | **dev only:** ~2,000 mock findings and the users `payments_manager` / `retail_manager` (idempotent) |
+| `make sync-full` | copy all findings from DefectDojo into ClickHouse (`make sync` = incremental) |
+| `make rbac` | database, dataset, roles, RLS rules, dashboard, demo users |
+| `make verify` | logs in as every demo user and checks the rows they get |
+
+DefectDojo uses port 8080 by default. If it is busy, set `DD_PORT=8081` **and**
+`DD_PUBLIC_URL=http://localhost:8081` in `.env` (the dashboard links use `DD_PUBLIC_URL`).
+Optional: `make airflow-demo` runs the same sync as real Airflow 2.10 DAGs
+(http://localhost:8082, user `admin`, password `AIRFLOW_ADMIN_PASSWORD`).
 
 Admin login: `admin` / `admin`. Demo users (password `Passw0rd!`):
 
@@ -53,6 +71,43 @@ Admin login: `admin` / `admin`. Demo users (password `Passw0rd!`):
 | `unassigned_user` | Gamma, Scan_Reader only | **nothing** (fail-closed) |
 
 Dashboard: http://localhost:8088/superset/dashboard/repo-scan-results/
+
+DefectDojo demo users (password `DD_DEMO_USER_PASSWORD`): `payments_manager` (Writer on the
+payments product types `gateway`, `billing`, `fraud`) and `retail_manager` (retail only).
+The Superset users of the same name have the matching `Div_*` role.
+
+## DefectDojo demo
+
+Prerequisite: the quick start above has run.
+
+1. **Open the dashboard as `payments_manager`** (Superset login, password `Passw0rd!`). The table
+   **Findings to review** lists open findings with a link per finding. Only payments rows appear.
+   ![Superset dashboard as payments_manager](docs/images/defectdojo-demo/01-superset-findings-to-review.png)
+2. **Click a link** (`#189` here). DefectDojo opens at `<DD_PUBLIC_URL>/finding/<id>`; log in as
+   `payments_manager` there too.
+   ![DefectDojo finding page](docs/images/defectdojo-demo/02-defectdojo-finding-page.png)
+3. **Mark it false positive** with a note: menu, *Close Finding*, tick *False positive*, add the note, submit.
+   ![Close Finding form](docs/images/defectdojo-demo/03-defectdojo-mark-false-positive.png)
+   ![Finding after the change](docs/images/defectdojo-demo/04-defectdojo-after-false-positive.png)
+4. **Run `make sync`** (or wait for the 15-minute schedule) and reload the dashboard. Open findings drop
+   by one (159 to 158) and **Marked false positive (last 30 days)** goes up by one (11 to 12); the finding
+   leaves the table. Superset caches chart results for 5 minutes, so a chart can lag briefly
+   (dashboard **⋯ → Refresh dashboard** forces fresh results).
+   ![Dashboard after the sync](docs/images/defectdojo-demo/05-superset-kpi-after-sync.png)
+5. **As `retail_manager`, open the same finding URL** in DefectDojo: it answers *403 Forbidden*. DefectDojo
+   permissions line up with the Superset divisions.
+   ![retail_manager denied](docs/images/defectdojo-demo/06-defectdojo-retail-manager-denied.png)
+
+(Screenshots were taken headless against the local demo data; the finding links point at port 8081 because
+that machine's 8080 was busy.)
+
+## How the data gets in
+
+Everything comes from DefectDojo (Product Type = product suite, Product, Engagement = repo, Test type =
+defect type). The sync maps each product suite to a division with `security.product_suites` (names must equal
+the DefectDojo Product Type names exactly). A suite without a mapping is stored with an empty division and is
+visible only to `Admin`/`Sec_Leadership`. Details, Airflow connections and the service user (global Reader):
+[AGENTS.md §5](AGENTS.md#5-common-tasks).
 
 ## Access model in one paragraph
 
@@ -70,8 +125,13 @@ division role gets `1=0`, which shows nothing. Everything is declared in
 1. Download the release assets: `airgap-images-amd64.tar.gz`, `deploy-bundle.tar.gz`, `SHA256SUMS`.
 2. `sha256sum -c SHA256SUMS && gunzip -c airgap-images-amd64.tar.gz | docker load`
 3. `tar xzf deploy-bundle.tar.gz && cp .env.example .env`, then set every secret.
-4. Remove `clickhouse/initdb/02_seed.sql` (demo data), then run `docker compose up -d --wait`.
+4. Replace `clickhouse/initdb/02_seed.sql` (demo `product_suites` mapping) with your real mapping, then run
+   `docker compose up -d --wait`.
 5. `make rbac-prod` (same as `make rbac`, without demo users).
+6. Import `airflow/dags/` into your Airflow 2.10, create the connections `defectdojo_api` and
+   `clickhouse_scans`, run the full DAG once (AGENTS.md §5). The DefectDojo and Airflow **images are not in the
+   bundle**: point at the corporate instances, and test first against a **test** DefectDojo with
+   `defectdojo/seed.py --prefix <PFX>` and the mapping printed by `--print-mapping`.
 
 Upgrading an existing **Superset 4.1.x** instance: back up the metadata DB, then point
 `.env` at it and start `superset-init` (runs the migrations). A 4.1.1 DB with these RLS
@@ -89,7 +149,12 @@ source code). The full list of hardening changes and their reasons is in AGENTS.
 AGENTS.md             full guide for AI assistants and operators
 docker/superset/      hardened Superset image, config, security requirements
 docker/clickhouse|postgres|valkey/   patched supporting images (non-root)
-clickhouse/initdb/    schema, read-only user, synthetic demo data
+clickhouse/initdb/    product_suites, read-only user, demo suite mapping
+clickhouse/migrations/ idempotent DefectDojo layout (table, view, sync user)
+airflow/dags/         sync DAGs + dd_sync package (also the CLI behind make sync)
+defectdojo/seed.py    mock data for a (test) DefectDojo
+docker-compose.defectdojo.yml, docker-compose.airflow.yml   dev/CI only (their images are not shipped;
+                      the files are included for reference/testing)
 superset/             rbac.yaml, setup_rbac.py, verify_rls.py
 .github/workflows/    ci.yml (scan gate + e2e RLS test), release.yml (ghcr.io + air-gap bundle)
 ```

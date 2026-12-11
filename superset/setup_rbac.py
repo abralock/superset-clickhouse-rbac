@@ -55,7 +55,7 @@ def upsert_database(cfg: dict):
 
 def upsert_dataset(database, cfg: dict):
     from superset import db
-    from superset.connectors.sqla.models import SqlaTable, SqlMetric
+    from superset.connectors.sqla.models import SqlaTable, SqlMetric, TableColumn
 
     table = (
         db.session.query(SqlaTable)
@@ -71,6 +71,24 @@ def upsert_dataset(database, cfg: dict):
     table.main_dttm_col = cfg.get("dttm_col")
     if not any(m.metric_name == "count" for m in table.metrics):
         table.metrics.append(SqlMetric(metric_name="count", verbose_name="Findings", expression="COUNT(*)"))
+    calculated = {
+        "finding_link": (
+            "concat('<a href=\"', finding_url, '\" target=\"_blank\">#', toString(finding_id), '</a>')",
+            "STRING", "Finding link"),
+        "severity_rank": (
+            "multiIf(severity='critical',1,severity='high',2,severity='medium',3,severity='low',4,5)",
+            "INTEGER", "Severity rank"),
+    }
+    for col_name, (expr, ctype, verbose) in calculated.items():
+        col = next((c for c in table.columns if c.column_name == col_name), None)
+        if col is None:
+            col = TableColumn(column_name=col_name, table=table)
+            table.columns.append(col)
+        col.expression = expr
+        col.type = ctype
+        col.verbose_name = verbose
+        col.filterable = True
+        col.groupby = True
     db.session.commit()
     return table
 
@@ -152,19 +170,41 @@ def upsert_dashboard(cfg: dict, table, viewer_roles: list) -> None:
         ("Critical + high open", "big_number_total",
          {"metric": "count", **_big("critical / high"),
           "adhoc_filters": [_eq("status", "open"), _in("severity", ["critical", "high"])]}),
+        ("Marked false positive (last 30 days)", "big_number_total",
+         {"metric": "count", **_big("false positives"),
+          "adhoc_filters": [_eq("status", "false_positive"),
+                            {"expressionType": "SQL", "clause": "WHERE",
+                             "sqlExpression": "last_status_update >= now() - INTERVAL 30 DAY"}]}),
         ("Findings by product suite and severity", "echarts_timeseries_bar",
          {"x_axis": "product_suite", "metrics": ["count"], "groupby": ["severity"],
           "stack": "Stack", "orientation": "vertical", "row_limit": 1000}),
         ("Findings over time by severity", "echarts_timeseries_line",
-         {"x_axis": "scanned_at", "time_grain_sqla": "P1W", "metrics": ["count"],
+         {"x_axis": "found_at", "time_grain_sqla": "P1W", "metrics": ["count"],
           "groupby": ["severity"], "row_limit": 10000}),
-        ("Findings by scanner", "pie",
-         {"groupby": ["scanner"], "metric": "count", "donut": True, "show_legend": True}),
+        ("Findings by defect type", "pie",
+         {"groupby": ["defect_type"], "metric": "count", "donut": True, "show_legend": True}),
         ("Top repositories (open)", "table",
          {"query_mode": "aggregate", "groupby": ["division", "product_suite", "repo"],
           "metrics": ["count"], "adhoc_filters": [_eq("status", "open")],
           "order_desc": True, "timeseries_limit_metric": "count", "row_limit": 50}),
+        # Aggregate mode (GROUP BY every column, one row per finding because finding_link
+        # contains the id): Superset 6.1's raw mode does not expand calculated columns on
+        # ClickHouse (it re-renders `col` as "col" and the lookup misses), aggregate mode does.
+        ("Findings to review", "table",
+         {"query_mode": "aggregate", "adhoc_filters": [_eq("status", "open")],
+          "groupby": ["finding_link", "severity", "title", "product_suite", "product",
+                      "repo", "defect_type", "found_at"],
+          "metrics": [],
+          "order_by_cols": ['["severity_rank", true]', '["found_at", true]'],
+          "allow_render_html": True, "row_limit": 1000}),
     ]
+
+    old = db.session.query(Slice).filter_by(slice_name="Findings by scanner", datasource_id=table.id).all()
+    for o in old:
+        o.dashboards = []
+        db.session.delete(o)
+    if old:
+        log("removed obsolete chart 'Findings by scanner'")
 
     slices = []
     for name, viz, extra in charts:
@@ -194,6 +234,8 @@ def upsert_dashboard(cfg: dict, table, viewer_roles: list) -> None:
         "native_filter_configuration": [
             _native_filter("division", "Division", table.id, slices),
             _native_filter("product_suite", "Product suite", table.id, slices, parent="division"),
+            _native_filter("product", "Product", table.id, slices, parent="product_suite"),
+            _native_filter("defect_type", "Defect type", table.id, slices),
             _native_filter("severity", "Severity", table.id, slices),
             _native_filter("status", "Status", table.id, slices),
         ],
@@ -222,7 +264,7 @@ def _in(col, vals):
 
 
 def _time_filter():
-    return {"expressionType": "SIMPLE", "subject": "scanned_at", "operator": "TEMPORAL_RANGE",
+    return {"expressionType": "SIMPLE", "subject": "found_at", "operator": "TEMPORAL_RANGE",
             "comparator": "No filter", "clause": "WHERE"}
 
 
@@ -242,15 +284,15 @@ def _native_filter(column, label, dataset_id, slices, parent=None):
 
 
 def _layout(slices):
-    """Two big numbers on the first row, then two charts per row."""
+    """Three big numbers, then two charts per row, the review table full width."""
     pos = {
         "DASHBOARD_VERSION_KEY": "v2",
         "ROOT_ID": {"type": "ROOT", "id": "ROOT_ID", "children": ["GRID_ID"]},
         "GRID_ID": {"type": "GRID", "id": "GRID_ID", "children": [], "parents": ["ROOT_ID"]},
         "HEADER_ID": {"type": "HEADER", "id": "HEADER_ID", "meta": {"text": "Repository Scan Results"}},
     }
-    rows = [slices[0:2], slices[2:4], slices[4:6]]
-    heights = [25, 60, 60]
+    rows = [slices[0:3], slices[3:5], slices[5:7], slices[7:8]]
+    heights = [25, 60, 60, 80]
     for i, (row, h) in enumerate(zip(rows, heights)):
         row_id = f"ROW-{i}"
         pos["GRID_ID"]["children"].append(row_id)
@@ -261,7 +303,8 @@ def _layout(slices):
             pos[row_id]["children"].append(cid)
             pos[cid] = {"type": "CHART", "id": cid, "children": [],
                         "parents": ["ROOT_ID", "GRID_ID", row_id],
-                        "meta": {"chartId": s.id, "sliceName": s.slice_name, "width": 6, "height": h}}
+                        "meta": {"chartId": s.id, "sliceName": s.slice_name,
+                                 "width": 12 // len(row) if len(row) > 1 else 12, "height": h}}
     return pos
 
 

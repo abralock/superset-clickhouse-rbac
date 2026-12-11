@@ -52,10 +52,13 @@ services:
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
       CLICKHOUSE_SUPERSET_USER: ${CLICKHOUSE_SUPERSET_USER}
       CLICKHOUSE_SUPERSET_PASSWORD: ${CLICKHOUSE_SUPERSET_PASSWORD}
+      CLICKHOUSE_SYNC_USER: ${CLICKHOUSE_SYNC_USER}
+      CLICKHOUSE_SYNC_PASSWORD: ${CLICKHOUSE_SYNC_PASSWORD}
     ports:
       - "127.0.0.1:8123:8123"
     volumes:
       - ./clickhouse/initdb:/docker-entrypoint-initdb.d:ro
+      - ./clickhouse/migrations:/opt/repo-scan/migrations:ro
       - clickhouse_data:/var/lib/clickhouse
     ulimits:
       nofile: { soft: 262144, hard: 262144 }
@@ -80,6 +83,19 @@ services:
       test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8088/health', timeout=4).status == 200 else 1)"]
       interval: 10s
       retries: 30
+
+  dd-sync:
+    <<: *superset
+    entrypoint: ["/app/.venv/bin/python", "-m", "dd_sync"]
+    volumes:
+      - ./airflow/dags:/opt/dd/dags:ro
+    environment:
+      PYTHONPATH: /opt/dd/dags
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    profiles: ["sync"]
+    restart: "no"
 
 volumes:
   postgres_data:

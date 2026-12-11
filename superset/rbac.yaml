@@ -21,7 +21,7 @@ database:
 datasets:
   - table: repo_scan_results
     schema: security
-    dttm_col: scanned_at
+    dttm_col: found_at
 
 reader_role: Scan_Reader
 unrestricted_roles: [Admin, Sec_Leadership]
@@ -66,6 +66,12 @@ demo_users:
   - username: gateway_only_user
     roles: [Gamma, Scan_Reader, Div_Payments, Suite_Payments_Gateway]
     expect_where: "division = 'payments' AND product_suite = 'gateway'"
+  - username: payments_manager
+    roles: [Gamma, Scan_Reader, Div_Payments]
+    expect_where: "division = 'payments'"
+  - username: retail_manager
+    roles: [Gamma, Scan_Reader, Div_Retail]
+    expect_where: "division = 'retail'"
   - username: security_lead
     roles: [Gamma, Scan_Reader, Sec_Leadership]
     expect_where: "1 = 1"
