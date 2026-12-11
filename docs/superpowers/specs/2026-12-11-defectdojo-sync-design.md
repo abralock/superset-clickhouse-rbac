@@ -3,9 +3,10 @@
 Date: 2026-12-11 · Status: draft for approval
 
 > **Scope now (user, 2026-12-11): "for now just docker image, mock some data."**
-> Phase 1 runs entirely in this project's Docker stack against **mock
-> DefectDojo data**, with no real DefectDojo and no prod. The prod cutover
-> questions are deferred (§10). Phase 1 details are in §6.6.
+> Phase 1 runs entirely in Docker, with **real DefectDojo 2.40.3 (official
+> images) seeded with mock data** (user chose this over a fake API). Prod is
+> not touched. The prod cutover questions are deferred (§10). Phase 1 details
+> are in §6.6.
 
 ## 1. Intent
 
@@ -90,6 +91,13 @@ false-positive memory across re-imports), and one dashboard
 | A | DefectDojo replaces the old data; the DAG fills the existing `repo_scan_results` (as a view, see §6) | One source and one set of numbers; existing dataset and RLS rules reused. Anything writing to ClickHouse directly must stop. | **Chosen**: the user confirmed everything goes through DefectDojo |
 | B | Separate `defectdojo_findings` dataset alongside the old table | Two sets of numbers that disagree; a second dataset must carry every RLS rule (a missed one leaks all rows) | Rejected |
 | — | Write-back from Superset (button → DefectDojo API) | Needs custom Superset code or a proxy service, plus a second permission system to keep consistent | Rejected; the user is happy to land in DefectDojo |
+
+Test environment (user's choice): **real DefectDojo 2.40.3 in Docker, seeded
+with mock data**, rather than a fake API on the existing image. The fake API
+needed no new images, but its finding page would only have looked like
+DefectDojo's and its API could drift from the real one. Real DefectDojo shows
+managers exactly what prod shows them, including login, permissions and the
+false-positive note.
 
 Sync strategy (my call): **incremental every 15 minutes plus a full sync
 nightly**. Polling the full API every 15 minutes was rejected because of load
@@ -282,42 +290,53 @@ New section in `docs/MANUAL_SETUP.md`, "Switching to DefectDojo data":
 
 RLS rules are not touched.
 
-### 6.6 Phase 1: Docker demo with mock DefectDojo (builder's call within the user's "docker image + mock data")
+### 6.6 Phase 1: Docker demo with real DefectDojo and mock data
 
-**No new images.** Both new services run on the existing, already-scanned
-`superset-clickhouse` image. Its venv has `requests`, and the scripts are
-standard library plus `requests`. This means the demo also works inside the
-air gap from the current release bundle.
+**User's choice (2026-12-11): option A, real DefectDojo** rather than a fake
+API. That way the link opens the real finding page, with DefectDojo's own
+login, permissions and false-positive note.
 
-| Compose service | Command | Purpose |
-|---|---|---|
-| `defectdojo-mock` (port 8080) | `python /app/docs/airflow/mock_defectdojo/server.py` | Serves the DefectDojo 2.40 API shape (see below) |
-| `dd-sync` (one-shot, `make sync` / `make sync-full`) | `python -m dd_sync incremental\|full` | Runs the same `dd_sync` code the Airflow DAG calls, with connection settings from `.env` instead of Airflow connections |
+**DefectDojo stack:** `docker-compose.defectdojo.yml`, opt-in, started with `make defectdojo-up`.
+- Official images, unmodified, pinned to **2.40.3**: `defectdojo/defectdojo-django` and `defectdojo/defectdojo-nginx`.
+- Services follow DefectDojo's own 2.40 compose file: nginx (port **8080**), uwsgi, celeryworker, celerybeat, initializer, Postgres and Redis. The Postgres and Redis are DefectDojo's own, separate from Superset's.
+- The images are **not shipped** in the release and not part of `make scan`. The corporate network already runs DefectDojo.
+- It shares a Docker network with the main stack, so the sync reaches it as `http://defectdojo-nginx:8080`. Browsers reach it as `http://localhost:8080`, which is why `defectdojo_public_url` exists.
+- The first start takes a few minutes while the initializer sets up DefectDojo's database. `make defectdojo-up` waits until the API answers.
 
-**What `defectdojo-mock` serves:**
-- `GET /api/v2/findings/` (`related_fields`, `limit/offset`, `o=-last_status_update`, `test__engagement__product`, token check), `/api/v2/products/` and `/api/v2/product_types/`.
-- Response shapes copied from DefectDojo 2.40.
-- `/finding/<id>`: a plain page showing the finding, with **"Mark false positive"** (requires a note) and **"Reopen"** buttons. This is what the dashboard link opens, so the whole manager click flow can be shown.
+**Seed script:** `defectdojo/seed.py`, run with `make defectdojo-seed`. It is idempotent: it looks objects up by name before creating them. It uses DefectDojo's REST API with the admin token and creates:
+- **Product Types:**
+  - The 12 existing suites, `gateway` … `ml-platform`.
+  - Plus `legacy-tools`, deliberately **not mapped** to a division.
+- **Products:** 2–4 per suite.
+- **Engagements (= repos):** 1–3 per Product.
+- **Tests with real test types:** Trivy Scan, Semgrep JSON Report, Gitleaks Scan, Checkov Scan, Dependency Check Scan. That gives 5 distinct defect types.
+  - How findings get in is the builder's call: importing generated files in each tool's native format through `/api/v2/import-scan/`, or creating Tests and posting findings directly.
+  - Either way the result must show those 5 test types.
+- **Findings:** about 2,000, generated from a fixed seed so every run is the same. They include a mix of severities, some marked mitigated, some risk accepted, and some duplicates.
+- **Users:**
+  - `dd_sync`: **global Reader** with an API v2 token, which is written into the sync's `.env` settings.
+  - `payments_manager`: **Writer on the 3 payments Product Types** (`gateway`, `billing`, `fraud`) only. This shows that DefectDojo permissions mirror the Superset division.
+  - `retail_manager`: Writer on the retail Product Types.
 
-**Mock data:**
-- About 5,000 findings, generated from a fixed seed so every run is the same.
-- Product Types are the 12 existing suites (`gateway` … `ml-platform`), 2–4 Products each, 1–3 Engagements (repos) each.
-- Test types: Trivy, Semgrep, Gitleaks, Checkov, Dependency-Check.
-- A mix of statuses and duplicates.
-- One Product Type, `legacy-tools`, is deliberately **not mapped** to a division.
-- `02_seed.sql` keeps only the `product_suites` mapping rows. It no longer inserts findings.
+**Sync runner (`dd-sync`):**
+- A one-shot service on the existing `superset-clickhouse` image, so there's no new image. It runs `python -m dd_sync incremental|full` through `make sync` and `make sync-full`.
+- It runs the same `dd_sync` code the DAG calls, with connection settings from `.env` instead of Airflow connections.
 
 **Real Airflow:**
-- `docker-compose.airflow.yml` (opt-in, `make airflow-demo`) runs `apache/airflow:2.10.x` standalone, with `airflow/dags` mounted and the two connections pre-set to the mock and ClickHouse. This shows the actual DAG working on a laptop.
-- It is development only. It is not in the release bundle and not scanned, because it is not shipped.
-- CI uses it to parse the DAG and run one incremental task.
+- `docker-compose.airflow.yml` (opt-in, `make airflow-demo`) runs `apache/airflow:2.10.x` standalone, with `airflow/dags` mounted and the two connections pre-set.
+- It is development only: not in the release bundle and not scanned.
+
+**Inside the air gap:**
+- Point `.env` at a **test** instance of the corporate DefectDojo.
+- Run `defectdojo/seed.py` against it, using a dedicated test Product Type prefix. The seed script takes a `--prefix` option for this.
+- Then run `make sync-full`.
 
 **Demo script** (README):
-1. `make up rbac sync-full verify`.
-2. Log in as `payments_manager`, a new demo user with `Div_Payments`.
-3. Open "Findings to review" and click a link. The mock DefectDojo page opens.
-4. Mark the finding false positive.
-5. Run `make sync` (or wait for the Airflow schedule). The open count drops by one and "Marked false positive (last 30 days)" goes up.
+1. `make up defectdojo-up defectdojo-seed rbac sync-full verify`.
+2. In Superset, log in as `payments_manager`, a new demo user with `Div_Payments`. Open "Findings to review" and click a link.
+3. DefectDojo opens at `http://localhost:8080/finding/<id>`. Log in as `payments_manager` there too, and mark the finding false positive with a note.
+4. Run `make sync`, or wait for the Airflow schedule. The open count drops by one and "Marked false positive (last 30 days)" goes up.
+5. As `retail_manager`, opening a payments finding link in DefectDojo shows no access. This proves the two permission systems line up.
 
 ## 7. Testing
 
@@ -329,20 +348,16 @@ air gap from the current release bundle.
   - Incremental stop condition.
   - The full-sync guard.
   - Fixtures are real DefectDojo 2.40 `findings` JSON pages, including `related_fields`.
-- **Fake DefectDojo API** (`tests/fake_defectdojo.py`, standard-library HTTP server):
-  - Serves the fixtures with `limit/offset`, `o=-last_status_update` and token check.
-  - Has a control endpoint to flip a finding to false positive, delete one, or move a Product to another Product Type.
-- **End to end in CI**, with the stack plus the fake API:
+- **Tiny fake API for unit tests only** (`tests/fake_defectdojo.py`, standard-library HTTP server, serving recorded 2.40 JSON pages). It keeps unit tests fast and offline; the end-to-end test uses real DefectDojo.
+- **End to end in CI**, with the stack plus **real DefectDojo 2.40.3** and the seed script. State changes are made through the real DefectDojo API (PATCH, DELETE):
   1. Full sync, then `make verify`. RLS passes, using `expect_where` as today.
   2. Flip a finding to false positive, then run an incremental sync. Status changes, and the view's count for that finding is still 1.
   3. Move a Product to another suite, then run an **incremental** sync. The finding is visible **only** under the new division. This is the regression test for the anti-goal: query as the old division's user both through Superset and directly against the view with a `division = '<old>'` filter, with `optimize_move_to_prewhere_if_final` and `use_skip_indexes_if_final` set to 1. Run it on the prod ClickHouse version as well as 25.8.
   3b. Change a row in `security.product_suites`, then run an incremental sync. Rows move to the new division.
   4. Delete a finding, then run a full sync. It disappears.
-  5. Have the API return only 50% of findings. The full sync fails and nothing is tombstoned.
+  5. Reduce `dd_sync` from global Reader to Reader on only some Product Types (the realistic failure). The API then returns fewer findings, the full sync fails, and nothing is tombstoned.
   6. `python -c "import ..."` of the DAG file inside `apache/airflow:2.10.x` checks it parses under the real version. That image is CI-only, never shipped.
-- **One-off manual validation,** recorded in the PR:
-  - Real DefectDojo 2.40 and Airflow 2.10 in local Docker (not shipped).
-  - Import a sample scan, mark a false positive in the UI, and watch it reach the dashboard.
+- **One-off manual validation,** recorded in the PR: run the §6.6 demo script by hand in a browser, including step 5 (the cross-division click is denied).
 - `make scan` still passes; no shipped image changes except the docs copy.
 
 ## 8. Files touched
@@ -352,8 +367,9 @@ air gap from the current release bundle.
   - `airflow/dags/dd_sync/__init__.py`
   - `clickhouse/migrations/001_defectdojo.sql`
   - `tests/` (unit tests, fixtures, fake API)
-  - `airflow/mock_defectdojo/server.py` + mock data generator (the fake API from §7 *is* this mock)
-  - `airflow/dd_sync/__main__.py` (CLI runner)
+  - `docker-compose.defectdojo.yml` (opt-in real DefectDojo 2.40.3, not shipped)
+  - `defectdojo/seed.py` (mock data and users through the DefectDojo API)
+  - `airflow/dags/dd_sync/__main__.py` (CLI runner)
   - `docker-compose.airflow.yml` (dev-only Airflow 2.10)
 - **Changed:**
   - `clickhouse/initdb/01_schema.sh`: new table, view, sync user.
@@ -361,11 +377,11 @@ air gap from the current release bundle.
   - `superset/rbac.yaml`: `dttm_col`; suite role values.
   - `superset/setup_rbac.py`: calculated column, charts, filters.
   - `superset/verify_rls.py`: only if column names it uses change.
-  - `.env.example`, `docker-compose.yml`: sync user env, `defectdojo-mock` and `dd-sync` services.
-  - `Makefile`: `sync`, `sync-full`, `sync-test`, `airflow-demo` targets.
+  - `.env.example`, `docker-compose.yml`: sync user and DefectDojo env, `dd-sync` service.
+  - `Makefile`: `defectdojo-up`, `defectdojo-seed`, `sync`, `sync-full`, `sync-test`, `airflow-demo` targets.
   - `superset/rbac.yaml`: demo user `payments_manager`.
   - `.github/workflows/ci.yml`: unit tests and the e2e steps above.
-  - `.github/workflows/release.yml`: add `airflow` to the bundle tar.
+  - `.github/workflows/release.yml`: add `airflow`, `defectdojo` and the two opt-in compose files to the bundle tar.
   - `docker/superset/Dockerfile`: copy `airflow/` to `/app/docs/`.
   - `AGENTS.md`: §3 layout, a new §5 "DefectDojo sync" replacing "Connect real scanner data", §4.4 invariant "the dataset is the view; the table key stays `finding_id`", and §9 troubleshooting.
   - `README.md`, `docs/MANUAL_SETUP.md`.
