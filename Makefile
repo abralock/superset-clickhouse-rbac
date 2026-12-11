@@ -76,15 +76,23 @@ sync-full:            ## Full DefectDojo -> ClickHouse sync with tombstones
 
 defectdojo-up: .env   ## Dev only: start DefectDojo 2.40.3 and wait for its API (first start: minutes)
 	$(DDCOMPOSE) up -d $(DD_SERVICES)
+	@# The API answers long before dd-initializer has migrated the DB and created the
+	@# admin user, so wait for the initializer to exit 0 first, then for the API.
 	@# DRF answers an anonymous /api/v2/ with 403 in 2.40.3 (session auth listed first), not 401.
-	@echo "waiting for http://localhost:$(DD_PORT)/api/v2/ (timeout 600 s)"
-	@deadline=$$(( $$(date +%s) + 600 )); \
+	@echo "waiting for dd-initializer and http://localhost:$(DD_PORT)/api/v2/ (timeout 900 s)"
+	@deadline=$$(( $$(date +%s) + 900 )); \
 	while [ $$(date +%s) -lt $$deadline ]; do \
-	  code=$$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://localhost:$(DD_PORT)/api/v2/ || true); \
-	  case "$$code" in 200|401|403) echo "DefectDojo API is up (HTTP $$code)"; exit 0;; esac; \
+	  st=$$($(DDCOMPOSE) ps -a --format '{{.State}} {{.ExitCode}}' dd-initializer 2>/dev/null); \
+	  case "$$st" in \
+	    "exited 0") \
+	      code=$$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://localhost:$(DD_PORT)/api/v2/ || true); \
+	      case "$$code" in 200|401|403) echo "DefectDojo initialized, API is up (HTTP $$code)"; exit 0;; esac;; \
+	    exited*) echo "dd-initializer failed ($$st); logs:"; \
+	      $(DDCOMPOSE) logs --no-color --tail 200 dd-initializer; exit 1;; \
+	  esac; \
 	  sleep 5; \
 	done; \
-	echo "DefectDojo API did not answer within 600 s; dd-initializer logs:"; \
+	echo "DefectDojo not ready within 900 s; dd-initializer logs:"; \
 	$(DDCOMPOSE) logs --no-color --tail 200 dd-initializer; exit 1
 
 defectdojo-seed:      ## Dev only: idempotent mock data + users in DefectDojo
