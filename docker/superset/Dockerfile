@@ -81,6 +81,9 @@ COPY clickhouse/ /app/docs/clickhouse/
 COPY docker/superset/ /app/docs/docker/superset/
 COPY superset/ /app/docs/superset/
 COPY docs/ /app/docs/docs/
+COPY airflow/ /app/docs/airflow/
+COPY defectdojo/ /app/docs/defectdojo/
+COPY docker-compose.defectdojo.yml docker-compose.airflow.yml /app/docs/
 RUN chmod +x /app/docker/bootstrap.sh /app/docs/clickhouse/initdb/01_schema.sh
 
 HEALTHCHECK --interval=15s --timeout=5s --retries=20 \

@@ -2,6 +2,7 @@ COMPOSE  := docker compose
 REGISTRY ?= $(shell grep -E '^IMAGE_REGISTRY=' .env 2>/dev/null | cut -d= -f2 || echo ghcr.io/abralock)
 TAG      ?= $(shell grep -E '^IMAGE_TAG=' .env 2>/dev/null | cut -d= -f2 || echo latest)
 DD_PORT  ?= $(or $(shell grep -E '^DD_PORT=' .env 2>/dev/null | cut -d= -f2),8080)
+AIRFLOW_PORT ?= $(or $(shell grep -E '^AIRFLOW_PORT=' .env 2>/dev/null | cut -d= -f2),8082)
 IMAGES   := superset-clickhouse repo-scan-clickhouse repo-scan-postgres repo-scan-valkey
 TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
             -v $(CURDIR):/src:ro aquasec/trivy:0.77.0
@@ -96,6 +97,14 @@ AFCOMPOSE := docker compose -f docker-compose.yml -f docker-compose.airflow.yml 
 
 airflow-demo: .env    ## Dev Airflow 2.10 with the sync DAGs (http://localhost:$${AIRFLOW_PORT:-8082}, admin / AIRFLOW_ADMIN_PASSWORD)
 	$(AFCOMPOSE) up -d airflow
+	@echo "waiting for http://localhost:$(AIRFLOW_PORT)/health (timeout 300 s)"
+	@deadline=$$(( $$(date +%s) + 300 )); \
+	while [ $$(date +%s) -lt $$deadline ]; do \
+	  if curl -fs -o /dev/null -m 5 http://localhost:$(AIRFLOW_PORT)/health; then echo "Airflow is up"; exit 0; fi; \
+	  sleep 5; \
+	done; \
+	echo "Airflow did not answer within 300 s; logs:"; \
+	$(AFCOMPOSE) logs --no-color --tail 200 airflow; exit 1
 
 dag-check:            ## Parse the DAGs in the real Airflow 2.10.5 image
 	docker run --rm -v $(CURDIR)/airflow/dags:/opt/airflow/dags:ro apache/airflow:2.10.5 bash -c "airflow db migrate >/dev/null 2>&1 && python -c \"from airflow.models import DagBag; d=DagBag('/opt/airflow/dags', include_examples=False); assert not d.import_errors, d.import_errors; assert {'defectdojo_sync_incremental','defectdojo_sync_full'} <= set(d.dag_ids), d.dag_ids; print('dag-check OK')\""

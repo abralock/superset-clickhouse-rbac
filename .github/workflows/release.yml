@@ -117,6 +117,7 @@ jobs:
           docker save $images | gzip > airgap-images-amd64.tar.gz
           # pin the bundle's .env.example to this exact release
           sed -i "s|^IMAGE_TAG=.*|IMAGE_TAG=${tag}|" .env.example
-          tar czf deploy-bundle.tar.gz AGENTS.md README.md docs docker-compose.yml .env.example Makefile clickhouse superset docker
+          tar czf deploy-bundle.tar.gz AGENTS.md README.md docs docker-compose.yml .env.example Makefile clickhouse superset docker \
+            airflow defectdojo docker-compose.defectdojo.yml docker-compose.airflow.yml tests
           sha256sum airgap-images-amd64.tar.gz deploy-bundle.tar.gz > SHA256SUMS
           gh release upload "$RELEASE_TAG" airgap-images-amd64.tar.gz deploy-bundle.tar.gz SHA256SUMS --clobber
