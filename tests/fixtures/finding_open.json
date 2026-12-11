@@ -1,0 +1,37 @@
+{
+  "id": 42,
+  "title": "Vulnerable dependency foo",
+  "severity": "High",
+  "active": true,
+  "verified": false,
+  "false_p": false,
+  "is_mitigated": false,
+  "risk_accepted": false,
+  "out_of_scope": false,
+  "duplicate": false,
+  "cwe": 79,
+  "component_name": "foo",
+  "component_version": "1.2.3",
+  "file_path": "src/app.py",
+  "line": 12,
+  "date": "2026-12-01",
+  "created": "2026-12-01T08:15:30.123456Z",
+  "last_status_update": "2026-12-02T09:00:00.500000Z",
+  "mitigated": null,
+  "vulnerability_ids": [{"vulnerability_id": "CVE-2024-1"}],
+  "related_fields": {
+    "test": {
+      "id": 7,
+      "test_type": {"id": 3, "name": "Trivy Scan"},
+      "engagement": {
+        "id": 5,
+        "name": "payments-api",
+        "product": {
+          "id": 9,
+          "name": "Gateway Core",
+          "prod_type": {"id": 2, "name": "gateway"}
+        }
+      }
+    }
+  }
+}
