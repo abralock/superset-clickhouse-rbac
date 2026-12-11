@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+import requests
+
+from dd_sync.config import Settings
+from dd_sync.defectdojo import DefectDojoClient
+from dd_sync.http import make_session
+
+FIXTURE = json.loads((Path(__file__).parent.parent / "fixtures" / "finding_open.json").read_text())
+
+
+def make_findings(n, product_id=9):
+    out = []
+    for i in range(1, n + 1):
+        f = copy.deepcopy(FIXTURE)
+        f["id"] = i
+        f["last_status_update"] = "2026-12-02T09:%02d:00Z" % (i % 60)
+        f["related_fields"]["test"]["engagement"]["product"]["id"] = product_id
+        out.append(f)
+    return out
+
+
+def client(fake, page_size=500, token="abc"):
+    return DefectDojoClient(fake.url + "/", token, make_session(True, backoff_factor=0), page_size)
+
+
+def finding_requests(fake):
+    return [r for r in fake.requests if r["path"] == "/api/v2/findings/"]
+
+
+def test_pages_until_next_is_null(fake_dd):
+    fake_dd.findings = make_findings(1203)
+    pages = list(client(fake_dd).iter_finding_pages("id"))
+    assert [len(p) for p in pages] == [500, 500, 203]
+    reqs = finding_requests(fake_dd)
+    assert len(reqs) == 3
+    assert all(r["query"]["related_fields"] == "true" for r in reqs)
+    assert [r["query"]["offset"] for r in reqs] == ["0", "500", "1000"]
+    assert all(r["query"]["limit"] == "500" for r in reqs)
+    assert [f["id"] for p in pages for f in p] == list(range(1, 1204))
+
+
+def test_null_last_status_update_sorts_first(fake_dd):
+    fs = make_findings(3)
+    fs[1]["last_status_update"] = None
+    fake_dd.findings = fs
+    ids = [f["id"] for p in client(fake_dd).iter_finding_pages("-last_status_update") for f in p]
+    assert ids == [2, 3, 1]
+
+
+def test_token_header(fake_dd):
+    fake_dd.findings = make_findings(1)
+    list(client(fake_dd).iter_finding_pages("id"))
+    assert fake_dd.requests[0]["headers"]["Authorization"] == "Token abc"
+
+
+def _settings(**kw):
+    base = dict(dd_api_url="", dd_token=None, dd_user="u", dd_password="p",
+                dd_public_url="", ch_url="", ch_user="", ch_password="")
+    base.update(kw)
+    return Settings(**base)
+
+
+def test_login_with_password(fake_dd):
+    fake_dd.findings = make_findings(2)
+    c = DefectDojoClient.from_settings(_settings(dd_api_url=fake_dd.url))
+    pages = list(c.iter_finding_pages("id"))
+    assert len(pages[0]) == 2
+    logins = [r for r in fake_dd.requests if r["path"] == "/api/v2/api-token-auth/"]
+    assert len(logins) == 1
+    assert json.loads(logins[0]["body"]) == {"username": "u", "password": "p"}
+
+
+def test_from_settings_uses_token_without_login(fake_dd):
+    c = DefectDojoClient.from_settings(_settings(dd_api_url=fake_dd.url, dd_token="abc"))
+    list(c.iter_finding_pages("id"))
+    assert not [r for r in fake_dd.requests if r["method"] == "POST"]
+
+
+def test_retry_then_raise(fake_dd):
+    fake_dd.fail_after_pages = 0
+    fake_dd.status_on_fail = 503
+    with pytest.raises(requests.HTTPError):
+        list(client(fake_dd).iter_finding_pages("id"))
+    assert len(finding_requests(fake_dd)) == 4
+
+
+def test_401_not_retried(fake_dd):
+    fake_dd.fail_after_pages = 0
+    fake_dd.status_on_fail = 401
+    with pytest.raises(requests.HTTPError):
+        list(client(fake_dd).iter_finding_pages("id"))
+    assert len(finding_requests(fake_dd)) == 1
+
+
+def test_product_filter_param(fake_dd):
+    fake_dd.findings = make_findings(3, 7) + [dict(f, id=100 + f["id"]) for f in make_findings(2, 8)]
+    pages = list(client(fake_dd).iter_finding_pages("id", product_id=7))
+    assert sum(len(p) for p in pages) == 3
+    assert finding_requests(fake_dd)[0]["query"]["test__engagement__product"] == "7"
+
+
+def test_products_and_product_types_paginated(fake_dd):
+    fake_dd.products = [{"id": i, "name": "p%d" % i, "prod_type": i % 3 + 1} for i in range(1, 8)]
+    fake_dd.product_types = [{"id": i, "name": "t%d" % i} for i in range(1, 4)]
+    c = client(fake_dd, page_size=3)
+    assert c.products() == {i: ("p%d" % i, i % 3 + 1) for i in range(1, 8)}
+    assert c.product_types() == {1: "t1", 2: "t2", 3: "t3"}
