@@ -1,6 +1,7 @@
 """Superset dashboard checks against the running stack (needs rbac + sync-full)."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -83,3 +84,59 @@ def test_charts_exist(admin):
     assert "Findings to review" in names
     assert "Marked false positive (last 30 days)" in names
     assert "Findings by scanner" not in names
+
+
+# --- the dashboard's own query for "Findings to review" ---------------------------------
+# Derives the request from the chart's SAVED params, the way the table plugin does, so it
+# fails if the chart is switched to another query mode without the params staying valid
+# (a raw-mode table on ClickHouse does not expand calculated columns in Superset 6.1).
+RANK = {"critical": 1, "high": 2, "medium": 3, "low": 4, "info": 5}
+
+
+def frontend_query(params):
+    mode = params.get("query_mode", "aggregate")
+    if mode == "raw":
+        columns, metrics = list(params["all_columns"]), None  # raw mode sends no "metrics"
+    else:
+        columns, metrics = list(params["groupby"]), list(params.get("metrics") or [])
+    filters = [{"col": f["subject"], "op": f["operator"], "val": f["comparator"]}
+               for f in params.get("adhoc_filters", [])
+               if f.get("expressionType") == "SIMPLE" and f["operator"] == "=="]
+    orderby = [json.loads(o) for o in params.get("order_by_cols", [])]
+    q = {"columns": columns, "filters": filters, "orderby": orderby,
+         "row_limit": params["row_limit"], "extras": {"having": "", "where": ""}}
+    if metrics is not None:
+        q["metrics"] = metrics
+    return mode, q
+
+
+def test_findings_to_review_as_the_dashboard_runs_it(admin, ds_id):
+    r = admin.get(f"{BASE}/api/v1/chart/", params={"q": json.dumps(
+        {"filters": [{"col": "slice_name", "opr": "eq", "value": "Findings to review"}]})})
+    r.raise_for_status()
+    (chart,) = r.json()["result"]
+    full = admin.get(f"{BASE}/api/v1/chart/{chart['id']}")
+    full.raise_for_status()
+    params = json.loads(full.json()["result"]["params"])
+    assert params.get("allow_render_html") is True
+    mode, q = frontend_query(params)
+    expected = ["finding_link", "severity", "title", "product_suite", "product",
+                "repo", "defect_type", "found_at"]
+    assert q["columns"] == expected, (mode, q["columns"])
+    assert q["orderby"], "chart saves no ordering"
+
+    s = verify_rls.login("payments_manager", PASSWORD)
+    body = {"datasource": {"id": ds_id, "type": "table"}, "force": True,
+            "queries": [q], "result_format": "json", "result_type": "full"}
+    resp = s.post(f"{BASE}/api/v1/chart/data", json=body)
+    assert resp.status_code == 200, (mode, resp.text[:300])
+    rows = resp.json()["result"][0]["data"]
+    assert rows and len(rows) <= params["row_limit"]
+    for r_ in rows:
+        assert set(expected) <= set(r_), r_
+        assert LINK_RE.match(r_["finding_link"]), r_["finding_link"]
+        assert r_["product_suite"] in SUITES["payments"], r_
+    ids = [r_["finding_link"] for r_ in rows]
+    assert len(ids) == len(set(ids)), "a finding appears twice"
+    keys = [(RANK[r_["severity"]], r_["found_at"]) for r_ in rows]
+    assert keys == sorted(keys), "rows are not ordered by severity rank, then found_at"

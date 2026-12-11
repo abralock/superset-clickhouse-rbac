@@ -539,7 +539,7 @@ CI gates every build on: `trivy image --ignore-unfixed --severity HIGH,CRITICAL 
 | ClickHouse exits with `Permission denied` under `/etc/clickhouse-server` | the image runs as `clickhouse`; keep the `chown`/`chmod u+w` step in `docker/clickhouse/Dockerfile` |
 | Dashboard empty before the first sync | the view is empty until `make sync-full` (or the full DAG) ran once; then check the user has `Div_*` |
 | `WARNING unmapped product suites: {...}` | a DefectDojo Product Type has no row in `security.product_suites` (or differs in case/whitespace). Its findings have `division = ''`: only `Admin`/`Sec_Leadership` see them. Insert the mapping (§5); the next incremental run fixes the rows |
-| Full sync fails with `GuardError` (CLI exit 2); "no tombstones written" | DefectDojo returned < `DD_SYNC_GUARD_RATIO` (80%) of the live findings: usually the sync user lost global Reader or DefectDojo had an outage. Nothing was removed. Fix the cause and rerun; if the drop is real (mass deletion), run `DD_SYNC_GUARD_RATIO=0.5 make sync-full`-style once with a lower ratio via the CLI (the DAG cannot be overridden) |
+| Full sync fails with `GuardError` (CLI exit 2); "no tombstones written" | DefectDojo returned < `DD_SYNC_GUARD_RATIO` (80%) of the live findings: usually the sync user lost global Reader or DefectDojo had an outage. Nothing was removed. Fix the cause and rerun; if the drop is real (mass deletion), override it for one run with `docker compose run --rm -e DD_SYNC_GUARD_RATIO=0.5 dd-sync full` (`DD_SYNC_GUARD_RATIO=0.5 make sync-full` does NOT work: compose passes only `.env` and `-e`, not your shell; the DAG always uses 0.8) |
 | WARNING `the DefectDojo sync user has no global role; findings in products it cannot see are never tombstoned` | the sync user has no **directly granted** global role (a group role does not count). Grant global **Reader** to the user in DefectDojo |
 | WARNING `N findings in products not visible to the sync user were not tombstoned — check the sync user has global Reader` | same cause: deleted Products (and Products outside the user's Product Types) look like 404 to such a user, so their findings stay on the dashboard until fixed |
 | Dashboard link opens the wrong host or an unreachable one | `DD_PUBLIC_URL` / Airflow Variable `defectdojo_public_url` is wrong. Fix it and run a full sync: `finding_url` is rebuilt only for rows the sync writes, and a full run writes all of them |
@@ -547,7 +547,7 @@ CI gates every build on: `trivy image --ignore-unfixed --severity HIGH,CRITICAL 
 | "Findings to review" shows `Unknown expression identifier` | Superset 6.1 raw-mode tables do not expand calculated columns on ClickHouse (it rewrites `` `col` `` to `"col"`); the chart is built in **aggregate** mode by `setup_rbac.py`. Rerun `make rbac` |
 | ClickHouse init did not run | init scripts run only on an **empty** data volume; `make reset` (destroys data) or apply the SQL manually |
 | `ACCESS_DENIED` writing from Superset | expected: `superset_ro` is read-only |
-| Charts slow | check `ORDER BY (division, product_suite, repo, scanned_at)` still leads with the RLS columns |
+| Charts slow | every query aggregates the whole table through the view (the key is `finding_id` only, by design, §4.4): see "Sizing of the view" in §8 (give ClickHouse several GiB of memory for millions of findings); do not change the key or add `division` to it |
 
 ---
 
