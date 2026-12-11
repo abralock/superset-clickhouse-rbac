@@ -10,7 +10,9 @@ relies on (ordering, duplicate -> last_status_update, 404 for invisible findings
 """
 from __future__ import annotations
 
+import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -256,6 +258,48 @@ def test_guard_on_reduced_permissions(dd, ptypes):
             dd.post_json("global_roles/", {"user": user["id"], "role": roles["Reader"]})
         if member is not None:
             dd.call("DELETE", "product_type_members/%d/" % member["id"], ok=(404,))
+        run_sync("full")
+        assert st.live_count() == live
+
+
+def test_partial_permission_loss_not_tombstoned(dd, ptypes, caplog):
+    """R13: dd_sync loses one small product type (too little for the 80% guard). Its
+    findings 404 for dd_sync, but they must not be tombstoned; one warning counts them."""
+    name = os.environ["DD_SYNC_USER"]
+    user = next(u for u in dd.list("users/", username=name) if u["username"] == name)
+    roles = {r["name"]: r["id"] for r in dd.list("roles/")}
+    st = store()
+    live = st.live_count()
+    tombs = dead_count()
+    sizes = {r["product_suite"]: int(r["c"]) for r in ch_query(
+        "SELECT product_suite, count() AS c FROM %s GROUP BY product_suite" % VIEW)}
+    hidden_suite = min((c, n) for n, c in sizes.items() if n in ptypes)[1]
+    assert sizes[hidden_suite] > 0
+    assert live - sizes[hidden_suite] >= 0.8 * live, "pick a smaller product type"
+    members = []
+    try:
+        for g in global_roles(dd, user["id"]):
+            dd.call("DELETE", "global_roles/%d/" % g["id"])
+        for suite, pt in sorted(ptypes.items()):
+            if suite != hidden_suite:
+                members.append(dd.post_json("product_type_members/", {
+                    "user": user["id"], "product_type": pt, "role": roles["Reader"]}))
+
+        with caplog.at_level(logging.WARNING, logger="dd_sync"):
+            result = run_sync("full")
+
+        assert result.tombstoned == 0
+        assert dead_count() == tombs
+        assert st.live_count() == live
+        counts = [int(m.group(1)) for m in (
+            re.match(r"^(\d+) findings in products not visible to the sync user were not "
+                     r"tombstoned", r.getMessage()) for r in caplog.records) if m]
+        assert counts == [sizes[hidden_suite]], (hidden_suite, counts)
+    finally:
+        if not global_roles(dd, user["id"]):
+            dd.post_json("global_roles/", {"user": user["id"], "role": roles["Reader"]})
+        for m in members:
+            dd.call("DELETE", "product_type_members/%d/" % m["id"], ok=(404,))
         run_sync("full")
         assert st.live_count() == live
 

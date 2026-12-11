@@ -17,6 +17,11 @@ _LATEST = (
 )
 
 
+# Ids per product_ids_of query: parameters travel in the URL (ClickHouse http_max_uri_size
+# defaults to 1 MiB); 5000 ids of up to 20 digits stay far below it.
+_ID_CHUNK = 5000
+
+
 class ClickHouseError(Exception):
     pass
 
@@ -97,6 +102,21 @@ class FindingStore:
             "AND last_synced < {t0:DateTime64(3, 'UTC')}" % _LATEST,
             {"t0": value})
         return {int(r["finding_id"]) for r in rows}
+
+    def product_ids_of(self, ids: Set[int]) -> Dict[int, int]:
+        """finding_id -> product_id of its latest version, for the ids that are stored."""
+        out: Dict[int, int] = {}
+        todo = sorted(int(i) for i in ids)
+        for start in range(0, len(todo), _ID_CHUNK):  # keeps the URL (params) bounded
+            chunk = todo[start:start + _ID_CHUNK]
+            rows = self._ch.query(
+                "SELECT finding_id, argMax(product_id, synced_at) AS product_id "
+                "FROM security.defectdojo_findings "
+                "WHERE finding_id IN (SELECT arrayJoin({ids:Array(UInt64)})) "
+                "GROUP BY finding_id",
+                {"ids": "[%s]" % ",".join(str(i) for i in chunk)})
+            out.update((int(r["finding_id"]), int(r["product_id"])) for r in rows)
+        return out
 
     def write(self, rows: List[dict]) -> None:
         self._ch.insert("security.defectdojo_findings", rows)

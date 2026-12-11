@@ -154,3 +154,19 @@ def test_resurrection_live_tombstone_live(store):
     assert store.live_product_state()[9_100_203] == {("gateway", "payments")}
     assert BASE + 33 in store.live_ids_synced_before(T + timedelta(seconds=10))
     assert store.live_count() == before + 1
+
+
+def test_product_ids_of_latest_version(store):
+    store.write([row(BASE + 40, T, product_id=9_100_301),
+                 row(BASE + 41, T, product_id=9_100_302)])
+    store.write([row(BASE + 40, T + timedelta(seconds=5), product_id=9_100_303)])  # moved
+    got = store.product_ids_of({BASE + 40, BASE + 41, BASE + 49})  # 49: never stored
+    assert got == {BASE + 40: 9_100_303, BASE + 41: 9_100_302}
+    assert store.product_ids_of(set()) == {}
+
+
+def test_product_ids_of_large_set(store):
+    """Ids travel as one typed Array(UInt64) parameter, not a string-built IN list."""
+    store.write([row(BASE + 42, T, product_id=9_100_304)])
+    ids = set(range(BASE + 50_000, BASE + 70_000)) | {BASE + 42}
+    assert store.product_ids_of(ids) == {BASE + 42: 9_100_304}

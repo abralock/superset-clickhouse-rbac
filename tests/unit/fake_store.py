@@ -46,6 +46,9 @@ class FakeStore:
         t0 = t0.replace(microsecond=t0.microsecond // 1000 * 1000)  # DateTime64(3)
         return {fid for fid, r in self.view_rows().items() if _parse(r["synced_at"]) < t0}
 
+    def product_ids_of(self, ids: Set[int]) -> Dict[int, int]:
+        return {fid: r["product_id"] for fid, r in self._latest().items() if fid in ids}
+
     def write(self, rows: List[dict]) -> None:
         self.rows.extend(dict(r) for r in rows)
 

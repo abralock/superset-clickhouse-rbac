@@ -441,3 +441,75 @@ def test_resync_failure_propagates_and_retries_next_run(fake_dd):
     result = run_incremental(settings(), client(fake_dd), store, NOW3)
     assert result.resynced_products == [7]
     assert {store.view_rows()[i]["division"] for i in (1, 2)} == {"retail"}
+
+
+# --- R13: a 404 from a product the sync user cannot see is not a deletion --------------
+
+INVISIBLE_MSG = "findings in products not visible to the sync user were not tombstoned"
+
+
+def _two_products_live(fake_dd):
+    """Products 9 (gateway) and 7 (storefront), findings 1-10 in 9 and 11-20 in 7."""
+    set_products(fake_dd, {9: 1, 7: 2})
+    fake_dd.findings = ([finding(i, 9, 1, RECENT) for i in range(1, 11)]
+                        + [finding(i, 7, 2, RECENT) for i in range(11, 21)])
+    store = FakeStore(DIVISIONS)
+    run_full(settings(), client(fake_dd), store, NOW1)
+    assert store.live_count() == 20
+    return store
+
+
+def _warnings(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def test_full_404_in_visible_product_tombstoned(fake_dd, caplog):
+    store = _two_products_live(fake_dd)
+    fake_dd.findings = [f for f in fake_dd.findings if f["id"] != 3]
+
+    result = run_full(settings(), client(fake_dd), store, NOW2)
+
+    assert result.tombstoned == 1
+    assert 3 not in store.view_rows()
+    assert not [m for m in _warnings(caplog) if INVISIBLE_MSG in m]
+
+
+def test_full_404_in_invisible_product_kept_and_warned_once(fake_dd, caplog):
+    store = _two_products_live(fake_dd)
+    # The sync user lost product 7: it vanishes from /products/ and its findings 404.
+    fake_dd.products = [p for p in fake_dd.products if p["id"] != 7]
+    fake_dd.findings = [f for f in fake_dd.findings if f["id"] in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+                                                                  11, 12, 13, 14, 15, 16, 17, 18)]
+
+    result = run_full(settings(), client(fake_dd), store, NOW2)
+
+    assert result.tombstoned == 0
+    assert [r for r in store.rows if r["is_deleted"]] == []
+    assert {19, 20} <= set(store.view_rows())
+    msgs = [m for m in _warnings(caplog) if INVISIBLE_MSG in m]
+    assert len(msgs) == 1 and msgs[0].startswith("2 ")
+    assert "global Reader" in msgs[0]
+
+
+def test_full_404_mixed_visible_and_invisible(fake_dd, caplog):
+    store = _two_products_live(fake_dd)
+    fake_dd.products = [p for p in fake_dd.products if p["id"] != 7]
+    gone = {3, 4, 19}  # 3, 4 deleted in visible product 9; 19 hidden in invisible product 7
+    fake_dd.findings = [f for f in fake_dd.findings if f["id"] not in gone]
+
+    result = run_full(settings(), client(fake_dd), store, NOW2)
+
+    assert result.tombstoned == 2
+    assert not {3, 4} & set(store.view_rows())
+    assert 19 in store.view_rows()
+    assert sorted(r["finding_id"] for r in store.rows if r["is_deleted"]) == [3, 4]
+    msgs = [m for m in _warnings(caplog) if INVISIBLE_MSG in m]
+    assert len(msgs) == 1 and msgs[0].startswith("1 ")
+
+
+def test_fake_store_product_ids_of():
+    store = FakeStore(DIVISIONS)
+    seed_store(store, [finding(1, 9, 1, OLD), finding(2, 7, 2, OLD)], NOW1)
+    seed_store(store, [finding(1, 8, 1, OLD)], NOW2)  # moved: latest version wins
+    assert store.product_ids_of({1, 2, 3}) == {1: 8, 2: 7}
+    assert store.product_ids_of(set()) == {}

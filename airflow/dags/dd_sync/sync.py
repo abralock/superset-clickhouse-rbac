@@ -20,6 +20,7 @@ class Store(Protocol):
     def live_count(self) -> int: ...
     def live_product_state(self) -> Dict[int, Set[Tuple[str, str]]]: ...
     def live_ids_synced_before(self, t0: datetime) -> Set[int]: ...
+    def product_ids_of(self, ids: Set[int]) -> Dict[int, int]: ...
     def write(self, rows: List[dict]) -> None: ...
 
 
@@ -99,6 +100,18 @@ def _full(s: Settings, dd: DefectDojoClient, store: Store, now: datetime,
     if len(gone) < len(candidates):
         log.warning("%d findings missed by paging still exist in DefectDojo; not tombstoned",
                     len(candidates) - len(gone))
+    # DefectDojo answers 404 for a finding the caller cannot see, so a 404 only means
+    # "deleted" when the finding's product is visible to the sync user. A product deleted
+    # in DefectDojo also disappears from /products/; its findings stay until the warning
+    # is acted on (same division, so no leak).
+    if gone:
+        visible = set(dd.products())
+        product_of = store.product_ids_of(set(gone))
+        hidden = [fid for fid in gone if product_of.get(fid) not in visible]
+        if hidden:
+            log.warning("%d findings in products not visible to the sync user were not "
+                        "tombstoned \u2014 check the sync user has global Reader", len(hidden))
+            gone = [fid for fid in gone if product_of.get(fid) in visible]
     store.write([tombstone_row(fid, now) for fid in gone])
     return SyncResult("full", run.fetched, run.written, len(gone), unmapped, [])
 
