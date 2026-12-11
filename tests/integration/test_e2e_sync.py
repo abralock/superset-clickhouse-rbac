@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "superset"))
 os.environ.setdefault("SUPERSET_URL", "http://superset:8088")
 import verify_rls  # noqa: E402
 
+MUTATES_DEFECTDOJO = True  # see conftest.py: dev/CI DefectDojo only
 VIEW = "security.repo_scan_results"
 TABLE = "security.defectdojo_findings"
 SS_PASSWORD = verify_rls.PASSWORD

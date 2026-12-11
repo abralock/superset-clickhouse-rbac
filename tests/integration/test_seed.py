@@ -9,6 +9,7 @@ import sys
 import pytest
 import requests
 
+MUTATES_DEFECTDOJO = True  # see conftest.py: dev/CI DefectDojo only
 API = os.environ.get("DD_API_URL", "http://defectdojo-nginx:8080").rstrip("/")
 SEED = os.path.join(os.path.dirname(__file__), "..", "..", "defectdojo", "seed.py")
 SUITES = {"gateway", "billing", "fraud", "storefront", "loyalty", "erp", "hr-portal",
