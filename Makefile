@@ -5,7 +5,9 @@ IMAGES   := superset-clickhouse repo-scan-clickhouse repo-scan-postgres repo-sca
 TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
             -v $(CURDIR):/src:ro aquasec/trivy:0.77.0
 
-.PHONY: up down reset build rbac rbac-prod verify scan scan-images scan-repo logs save
+.PHONY: up down reset build migrate test-integration rbac rbac-prod verify scan scan-images scan-repo logs save
+
+TESTPY   := docker run --rm --network repo-scan-dashboard_default --env-file .env -e PYTHONPATH=/src/airflow/dags -v $(CURDIR):/src -w /src python:3.12-slim
 
 .env:
 	cp .env.example .env
@@ -21,6 +23,12 @@ down:                 ## Stop the stack, keep data
 
 reset:                ## Stop the stack and delete all data volumes
 	$(COMPOSE) down -v
+
+migrate:              ## Apply the idempotent ClickHouse migration to a running stack
+	$(COMPOSE) exec -T clickhouse /opt/repo-scan/migrations/001_defectdojo.sh
+
+test-integration:     ## Integration tests (T=path to limit), needs the stack up
+	$(TESTPY) sh -c "pip install -q pytest requests && pytest -q tests/integration $(T)"
 
 rbac:                 ## Apply superset/rbac.yaml incl. demo users and dashboard
 	$(COMPOSE) exec -T superset python /app/rbac/setup_rbac.py
