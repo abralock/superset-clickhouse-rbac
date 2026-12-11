@@ -122,7 +122,7 @@ tests/fixtures/                              DefectDojo 2.40 JSON pages
   - `test_moved_finding_never_visible_to_old_division`: insert `(division='payments', product_suite='gateway')` at t1, then `(division='retail', product_suite='storefront')` at t2. Run `SELECT count() FROM security.repo_scan_results WHERE division='payments' AND finding_id=9000003 SETTINGS optimize_move_to_prewhere_if_final=1, use_skip_indexes_if_final=1` and assert **0**. The same with `retail` returns 1.
   - `test_superset_ro_can_read_view_not_write`: SELECT from the view as `superset_ro` succeeds; INSERT into the table as `superset_ro` fails with `READONLY`/`ACCESS_DENIED`.
   - `test_dd_sync_grants`: as `dd_sync`, INSERT into `defectdojo_findings` and SELECT from `product_suites` succeed; `SELECT` from `system.users` fails.
-  - `test_migration_idempotent`: run the migration twice (`subprocess` is not available in the test container, so run it via the `migrate` target in Step 4). The test asserts `system.tables` has exactly `defectdojo_findings`, `repo_scan_results` (engine `View`) and `product_suites` in `security`, plus `repo_scan_results_legacy` **only if** it existed before.
+  - `test_schema_layout`: `system.tables` for database `security` contains `defectdojo_findings` (`ReplacingMergeTree`), `repo_scan_results` (`View`) and `product_suites`, and nothing else except an optional `repo_scan_results_legacy`. Step 4 runs `make migrate` twice before this test, which is how idempotency is checked.
 
 - [ ] **Step 2: Run them to verify they fail.**
   Run: `make reset up && make test-integration T=tests/integration/test_clickhouse_view.py`
@@ -255,7 +255,7 @@ tests/fixtures/                              DefectDojo 2.40 JSON pages
 
 - [ ] **Step 1: Write the failing tests.** Use ids ≥ 9_100_000 with teardown as in Task 1, connecting as `dd_sync`:
   - `test_insert_roundtrip_hostile_text`: title `'a"b\\c\n<script>alert(1)</script> 😀'` and file_path `"x'y"` read back from the view byte-identical.
-  - `test_max_last_status_update`: returns the latest value as a UTC-aware datetime, and `None` for an empty id range. Use a scoped query helper or assert ≥ the inserted value.
+  - `test_max_last_status_update`: after inserting a row with `last_status_update = 2099-01-01 00:00:00`, the result equals that instant as a UTC-aware datetime. Use a far-future value so seeded data can't exceed it.
   - `test_live_product_state_ignores_tombstoned`
   - `test_live_ids_synced_before`: a row synced at T0−1s is included; one synced at T0+1s is not.
   - `test_division_map_reads_seed`: contains `('gateway','payments')`, and `'legacy-tools'` is absent.
@@ -270,7 +270,7 @@ tests/fixtures/                              DefectDojo 2.40 JSON pages
 
 **Files:**
 - Create: `airflow/dags/dd_sync/sync.py`
-- Create: `tests/unit/fake_store.py`: `FakeStore`, an in-memory implementation of `Store` that keeps every written row and computes `argMax` semantics in Python.
+- Create: `tests/unit/fake_store.py`: `FakeStore`, an in-memory implementation of `Store` that keeps every written row and computes `argMax` semantics in Python. Its constructor is `FakeStore(division_map: dict[str, str])`, and `.division_map_data` is mutable so tests can change the mapping.
 - Create: `tests/unit/test_sync.py`
 
 **Interfaces:**
@@ -345,7 +345,7 @@ Algorithm decisions the tests pin:
   - Returns 0 on success, 2 on `GuardError` (message to stderr), and 1 on any other exception (traceback to stderr).
 
 - [ ] **Step 1: Write failing tests.**
-  - `test_cli_incremental_json_line`: `fake_dd`, plus a monkeypatched `FindingStore` → `FakeStore`. Exit 0, and stdout parses as JSON with `mode == "full"` (the store starts empty, so it falls through to a full run, which reports `"incremental->full"`; assert that exact string).
+  - `test_cli_incremental_json_line`: `fake_dd`, plus a monkeypatched `FindingStore` → `FakeStore` that starts empty. Exit 0, and stdout parses as JSON with `mode == "incremental->full"`.
   - `test_cli_guard_exit_2`
   - `test_cli_bad_mode_exit_usage`: argparse exits with code 2 for `foo`.
 - [ ] **Step 2: Run** `make test-unit`. Expected: FAIL.
@@ -553,6 +553,7 @@ Algorithm decisions the tests pin:
   - Replace the "Apply RBAC / RLS" and "Verify RLS" steps with `make migrate defectdojo-up defectdojo-seed sync-full rbac verify test-integration`.
   - On failure, also print `docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo logs --tail 100 dd-uwsgi dd-initializer`.
   - `make scan` is unchanged; it scans only the 4 shipped images.
+  - After `verify`, run `make airflow-demo` and then `airflow dags test defectdojo_sync_incremental` (the command from Task 10 Step 4), as spec §6.6 requires one real Airflow task run in CI.
 - Modify: `.github/workflows/release.yml`: the bundle `tar` adds `airflow defectdojo docker-compose.defectdojo.yml docker-compose.airflow.yml tests`.
 - Modify: `docker/superset/Dockerfile`: add `COPY airflow/ /app/docs/airflow/` and `COPY defectdojo/ /app/docs/defectdojo/`, plus the two compose files, next to the existing docs copies.
 - Modify: `.dockerignore`: add `tests/fixtures/*.json` only if size matters (skip otherwise).
