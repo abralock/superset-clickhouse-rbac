@@ -120,6 +120,19 @@ def test_mitigated_timestamp_formatted():
     assert r["status"] == "mitigated"
 
 
+def test_to_row_on_real_page():
+    # A real /api/v2/findings/?related_fields=true page from DefectDojo 2.40.3 (make defectdojo-seed).
+    path = os.path.join(os.path.dirname(__file__), "..", "fixtures", "findings_page_real.json")
+    with open(path) as fh:
+        page = json.load(fh)
+    assert page["results"]
+    for f in page["results"]:
+        r = to_row(f, {"gateway": "payments"}, "http://localhost:8080", SYNCED)
+        for col in ("product_suite", "product", "repo", "defect_type"):
+            assert r[col], (f["id"], col)
+        assert r["finding_url"] == "http://localhost:8080/finding/%d" % f["id"]
+
+
 def test_tombstone_row():
     t = tombstone_row(7, SYNCED)
     assert t == {"finding_id": 7, "synced_at": "2026-12-11 05:30:12.345", "is_deleted": 1}

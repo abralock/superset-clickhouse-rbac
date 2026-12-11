@@ -1,11 +1,17 @@
 COMPOSE  := docker compose
 REGISTRY ?= $(shell grep -E '^IMAGE_REGISTRY=' .env 2>/dev/null | cut -d= -f2 || echo ghcr.io/abralock)
 TAG      ?= $(shell grep -E '^IMAGE_TAG=' .env 2>/dev/null | cut -d= -f2 || echo latest)
+DD_PORT  ?= $(or $(shell grep -E '^DD_PORT=' .env 2>/dev/null | cut -d= -f2),8080)
 IMAGES   := superset-clickhouse repo-scan-clickhouse repo-scan-postgres repo-scan-valkey
 TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
             -v $(CURDIR):/src:ro aquasec/trivy:0.77.0
 
-.PHONY: up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-repo logs save sync sync-full
+.PHONY: up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-repo logs save sync sync-full \
+        defectdojo-up defectdojo-seed defectdojo-down
+
+# Dev/CI-only DefectDojo 2.40.3 (never in IMAGES, scan or save).
+DDCOMPOSE   := docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo
+DD_SERVICES := dd-postgres dd-redis dd-initializer dd-uwsgi dd-celerybeat dd-celeryworker defectdojo-nginx
 
 TESTPY   := docker run --rm --network repo-scan-dashboard_default --env-file .env -e PYTHONPATH=/src/airflow/dags -v $(CURDIR):/src -w /src python:3.12-slim
 
@@ -66,3 +72,22 @@ sync:                 ## Incremental DefectDojo -> ClickHouse sync (profile "syn
 
 sync-full:            ## Full DefectDojo -> ClickHouse sync with tombstones
 	$(COMPOSE) run --rm dd-sync full
+
+defectdojo-up: .env   ## Dev only: start DefectDojo 2.40.3 and wait for its API (first start: minutes)
+	$(DDCOMPOSE) up -d $(DD_SERVICES)
+	@# DRF answers an anonymous /api/v2/ with 403 in 2.40.3 (session auth listed first), not 401.
+	@echo "waiting for http://localhost:$(DD_PORT)/api/v2/ (timeout 600 s)"
+	@deadline=$$(( $$(date +%s) + 600 )); \
+	while [ $$(date +%s) -lt $$deadline ]; do \
+	  code=$$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://localhost:$(DD_PORT)/api/v2/ || true); \
+	  case "$$code" in 200|401|403) echo "DefectDojo API is up (HTTP $$code)"; exit 0;; esac; \
+	  sleep 5; \
+	done; \
+	echo "DefectDojo API did not answer within 600 s; dd-initializer logs:"; \
+	$(DDCOMPOSE) logs --no-color --tail 200 dd-initializer; exit 1
+
+defectdojo-seed:      ## Dev only: idempotent mock data + users in DefectDojo
+	$(DDCOMPOSE) run --rm dd-seed
+
+defectdojo-down:      ## Dev only: stop DefectDojo, keep its data
+	$(DDCOMPOSE) down $(DD_SERVICES)

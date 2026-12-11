@@ -1,0 +1,107 @@
+# DEV/CI ONLY: a real DefectDojo 2.40.3 to demonstrate the sync end to end.
+# Not shipped, not scanned (not in `make scan` / `make save` / the release).
+# The corporate network already runs DefectDojo; point .env at it instead.
+#
+# Merged into the main project (same default network, so the sync reaches it
+# as http://defectdojo-nginx:8080):
+#   docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo ...
+# Use `make defectdojo-up`, `make defectdojo-seed`, `make defectdojo-down`.
+#
+# Services follow DefectDojo's own 2.40.3 docker-compose.yml, minus the
+# extra_settings bind mount. Postgres and Redis are DefectDojo's own.
+# The DefectDojo images are published for linux/amd64 only (emulated on arm64).
+
+x-dd-django: &dd-django
+  image: defectdojo/defectdojo-django:2.40.3
+  platform: linux/amd64
+  profiles: ["defectdojo"]
+  environment: &dd-env
+    DD_DEBUG: "False"
+    DD_ALLOWED_HOSTS: "*"
+    DD_DATABASE_URL: postgresql://defectdojo:${DD_DB_PASSWORD:?set DD_DB_PASSWORD in .env}@dd-postgres:5432/defectdojo
+    DD_CELERY_BROKER_URL: redis://dd-redis:6379/0
+    DD_SECRET_KEY: ${DD_SECRET_KEY:?set DD_SECRET_KEY in .env}
+    DD_CREDENTIAL_AES_256_KEY: ${DD_CREDENTIAL_AES_256_KEY:?set DD_CREDENTIAL_AES_256_KEY in .env}
+    DD_DATABASE_READINESS_TIMEOUT: "30"
+  volumes:
+    - dd_media:/app/media
+  depends_on:
+    - dd-postgres
+    - dd-redis
+
+services:
+  defectdojo-nginx:
+    image: defectdojo/defectdojo-nginx:2.40.3
+    platform: linux/amd64
+    profiles: ["defectdojo"]
+    environment:
+      DD_UWSGI_HOST: dd-uwsgi
+      DD_UWSGI_PORT: "3031"
+    ports:
+      - "127.0.0.1:${DD_PORT:-8080}:8080"
+    volumes:
+      - dd_media:/usr/share/nginx/html/media
+    depends_on:
+      - dd-uwsgi
+
+  dd-uwsgi:
+    <<: *dd-django
+    entrypoint: ["/wait-for-it.sh", "dd-postgres:5432", "-t", "30", "--", "/entrypoint-uwsgi.sh"]
+    depends_on:
+      - dd-initializer
+      - dd-postgres
+      - dd-redis
+
+  dd-celerybeat:
+    <<: *dd-django
+    entrypoint: ["/wait-for-it.sh", "dd-postgres:5432", "-t", "30", "--", "/entrypoint-celery-beat.sh"]
+
+  dd-celeryworker:
+    <<: *dd-django
+    entrypoint: ["/wait-for-it.sh", "dd-postgres:5432", "-t", "30", "--", "/entrypoint-celery-worker.sh"]
+
+  dd-initializer:
+    <<: *dd-django
+    entrypoint: ["/wait-for-it.sh", "dd-postgres:5432", "-t", "30", "--", "/entrypoint-initializer.sh"]
+    environment:
+      <<: *dd-env
+      DD_ADMIN_USER: ${DD_ADMIN_USER:-admin}
+      DD_ADMIN_PASSWORD: ${DD_ADMIN_PASSWORD:?set DD_ADMIN_PASSWORD in .env}
+      DD_ADMIN_MAIL: admin@defectdojo.local
+      DD_ADMIN_FIRST_NAME: Admin
+      DD_ADMIN_LAST_NAME: User
+      DD_INITIALIZE: "true"
+    volumes: []
+    depends_on:
+      - dd-postgres
+    restart: "no"
+
+  dd-postgres:
+    image: postgres:17.0-alpine
+    profiles: ["defectdojo"]
+    environment:
+      POSTGRES_DB: defectdojo
+      POSTGRES_USER: defectdojo
+      POSTGRES_PASSWORD: ${DD_DB_PASSWORD:?set DD_DB_PASSWORD in .env}
+    volumes:
+      - dd_postgres:/var/lib/postgresql/data
+
+  dd-redis:
+    image: redis:7.2.5-alpine
+    profiles: ["defectdojo"]
+
+  # Mock data + users through the DefectDojo API. Runs on the existing
+  # superset-clickhouse image (no new image); spelled out because YAML anchors
+  # from docker-compose.yml do not cross files.
+  dd-seed:
+    image: ${IMAGE_REGISTRY:-ghcr.io/abralock}/superset-clickhouse:${IMAGE_TAG:-latest}
+    env_file: .env
+    entrypoint: ["/app/.venv/bin/python", "/opt/dd/seed/seed.py"]
+    volumes:
+      - ./defectdojo:/opt/dd/seed:ro
+    profiles: ["defectdojo"]
+    restart: "no"
+
+volumes:
+  dd_postgres:
+  dd_media:
