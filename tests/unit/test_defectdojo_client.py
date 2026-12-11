@@ -146,3 +146,31 @@ def test_finding_exists_401_raises(fake_dd):
     fake_dd.findings = make_findings(1)
     with pytest.raises(requests.HTTPError):
         client(fake_dd, token="wrong").finding_exists(1)
+
+
+def test_has_global_role_true(fake_dd):
+    assert client(fake_dd).has_global_role() is True  # fake default: global Reader
+    assert [r["path"] for r in fake_dd.requests] == ["/api/v2/user_profile/"]
+    assert fake_dd.requests[0]["headers"]["Authorization"] == "Token abc"
+
+
+@pytest.mark.parametrize("global_role", [None, {"id": 3, "user": 2, "group": None, "role": None}])
+def test_has_global_role_false(fake_dd, global_role):
+    fake_dd.global_role = global_role
+    assert client(fake_dd).has_global_role() is False
+
+
+def test_has_global_role_absent_key_false(fake_dd):
+    fake_dd.global_role = "absent"
+    assert client(fake_dd).has_global_role() is False
+
+
+def test_has_global_role_5xx_raises(fake_dd):
+    fake_dd.status_on_user_profile = 503
+    with pytest.raises(requests.HTTPError):
+        client(fake_dd).has_global_role()
+
+
+def test_has_global_role_401_raises(fake_dd):
+    with pytest.raises(requests.HTTPError):
+        client(fake_dd, token="wrong").has_global_role()

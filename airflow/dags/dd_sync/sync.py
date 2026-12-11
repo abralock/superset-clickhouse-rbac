@@ -100,11 +100,14 @@ def _full(s: Settings, dd: DefectDojoClient, store: Store, now: datetime,
     if len(gone) < len(candidates):
         log.warning("%d findings missed by paging still exist in DefectDojo; not tombstoned",
                     len(candidates) - len(gone))
-    # DefectDojo answers 404 for a finding the caller cannot see, so a 404 only means
-    # "deleted" when the finding's product is visible to the sync user. A product deleted
-    # in DefectDojo also disappears from /products/; its findings stay until the warning
-    # is acted on (same division, so no leak).
-    if gone:
+    # DefectDojo answers 404 for a finding the caller cannot see. With a global role the
+    # sync user sees everything, so a 404 is a deletion (deleted Products included).
+    # Without one, a 404 only means "deleted" when the finding's product is visible to the
+    # sync user; the rest (incl. deleted Products) stay until the role is fixed (same
+    # division, so no leak).
+    if gone and not dd.has_global_role():
+        log.warning("the DefectDojo sync user has no global role; findings in products it "
+                    "cannot see are never tombstoned \u2014 give it global Reader")
         visible = set(dd.products())
         product_of = store.product_ids_of(set(gone))
         hidden = [fid for fid in gone if product_of.get(fid) not in visible]

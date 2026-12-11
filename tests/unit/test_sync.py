@@ -476,7 +476,9 @@ def test_full_404_in_visible_product_tombstoned(fake_dd, caplog):
 
 def test_full_404_in_invisible_product_kept_and_warned_once(fake_dd, caplog):
     store = _two_products_live(fake_dd)
-    # The sync user lost product 7: it vanishes from /products/ and its findings 404.
+    # The sync user lost its global role and product 7: it vanishes from /products/ and
+    # its findings 404.
+    fake_dd.global_role = None
     fake_dd.products = [p for p in fake_dd.products if p["id"] != 7]
     fake_dd.findings = [f for f in fake_dd.findings if f["id"] in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
                                                                   11, 12, 13, 14, 15, 16, 17, 18)]
@@ -493,6 +495,7 @@ def test_full_404_in_invisible_product_kept_and_warned_once(fake_dd, caplog):
 
 def test_full_404_mixed_visible_and_invisible(fake_dd, caplog):
     store = _two_products_live(fake_dd)
+    fake_dd.global_role = None
     fake_dd.products = [p for p in fake_dd.products if p["id"] != 7]
     gone = {3, 4, 19}  # 3, 4 deleted in visible product 9; 19 hidden in invisible product 7
     fake_dd.findings = [f for f in fake_dd.findings if f["id"] not in gone]
@@ -513,3 +516,67 @@ def test_fake_store_product_ids_of():
     seed_store(store, [finding(1, 8, 1, OLD)], NOW2)  # moved: latest version wins
     assert store.product_ids_of({1, 2, 3}) == {1: 8, 2: 7}
     assert store.product_ids_of(set()) == {}
+
+
+# --- R15: with a global role, a 404 is a deletion even when the product is gone ----------
+
+NO_GLOBAL_MSG = "has no global role"
+
+
+def _product_with_two(fake_dd):
+    """Product 9: findings 1-10; product 7: findings 11-12 (small, so the guard passes)."""
+    set_products(fake_dd, {9: 1, 7: 2})
+    fake_dd.findings = ([finding(i, 9, 1, RECENT) for i in range(1, 11)]
+                        + [finding(i, 7, 2, RECENT) for i in (11, 12)])
+    store = FakeStore(DIVISIONS)
+    run_full(settings(), client(fake_dd), store, NOW1)
+    return store
+
+
+def _delete_product_7(fake_dd):
+    fake_dd.products = [p for p in fake_dd.products if p["id"] != 7]  # cascades to findings
+    fake_dd.findings = [f for f in fake_dd.findings if f["id"] not in (11, 12)]
+
+
+def test_full_global_role_tombstones_deleted_product(fake_dd, caplog):
+    store = _product_with_two(fake_dd)
+    _delete_product_7(fake_dd)
+
+    result = run_full(settings(), client(fake_dd), store, NOW2)
+
+    assert result.tombstoned == 2
+    assert sorted(store.view_rows()) == list(range(1, 11))
+    assert not [m for m in _warnings(caplog) if INVISIBLE_MSG in m or NO_GLOBAL_MSG in m]
+    assert [r["path"] for r in fake_dd.requests].count("/api/v2/user_profile/") == 1
+
+
+def test_full_no_global_role_keeps_deleted_product_and_warns(fake_dd, caplog):
+    store = _product_with_two(fake_dd)
+    _delete_product_7(fake_dd)
+    fake_dd.global_role = None
+
+    result = run_full(settings(), client(fake_dd), store, NOW2)
+
+    assert result.tombstoned == 0
+    assert {11, 12} <= set(store.view_rows())
+    msgs = _warnings(caplog)
+    assert len([m for m in msgs if NO_GLOBAL_MSG in m]) == 1
+    counts = [m for m in msgs if INVISIBLE_MSG in m]
+    assert len(counts) == 1 and counts[0].startswith("2 ")
+
+
+def test_full_no_candidates_skips_user_profile(fake_dd):
+    store = _product_with_two(fake_dd)
+    fake_dd.requests.clear()
+    run_full(settings(), client(fake_dd), store, NOW2)
+    assert "/api/v2/user_profile/" not in [r["path"] for r in fake_dd.requests]
+
+
+def test_full_user_profile_error_no_tombstones(fake_dd):
+    store = _product_with_two(fake_dd)
+    _delete_product_7(fake_dd)
+    fake_dd.status_on_user_profile = 500
+
+    with pytest.raises(requests.HTTPError):
+        run_full(settings(), client(fake_dd), store, NOW2)
+    assert [r for r in store.rows if r["is_deleted"]] == []

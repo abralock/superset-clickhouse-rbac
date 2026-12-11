@@ -20,6 +20,10 @@ class FakeDD:
         self.status_on_fail = 503
         self.after_page = None   # callable(pages_served), run after a findings page is built
         self.status_on_detail = None  # force this status on GET /api/v2/findings/<id>/
+        # /api/v2/user_profile/ global_role: default global Reader (role 5), as in normal
+        # setup; None = no global role; "absent" = key missing from the response.
+        self.global_role = {"id": 1, "user": 2, "group": None, "role": 5}
+        self.status_on_user_profile = None
         self.requests = []       # [{"method", "path", "query", "headers", "body"}]
         self.pages_served = 0
         self._lock = threading.Lock()
@@ -90,6 +94,15 @@ class FakeDD:
                         if f["id"] == int(detail.group(1)):
                             return self._send(200, f)
                     return self._send(404, {"detail": "Not found."})
+                if parts.path == "/api/v2/user_profile/":
+                    if fake.status_on_user_profile is not None:
+                        return self._send(fake.status_on_user_profile, {"detail": "boom"})
+                    profile = {"user": {"id": 2, "username": "dd_sync"},
+                               "user_contact_info": None, "dojo_group_member": [],
+                               "product_type_member": [], "product_member": []}
+                    if fake.global_role != "absent":
+                        profile["global_role"] = fake.global_role
+                    return self._send(200, profile)
                 if parts.path == "/api/v2/products/":
                     return self._page(parts.path, q, list(fake.products))
                 if parts.path == "/api/v2/product_types/":

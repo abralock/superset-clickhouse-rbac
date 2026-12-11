@@ -107,9 +107,11 @@ def view_row(fid):
                     % (VIEW, fid))
 
 
-def throwaway_finding(dd, ptypes, suite="gateway"):
+def throwaway_finding(dd, ptypes, suite="gateway", test=None):
     """A fresh finding on an existing payments Test, so destructive tests never touch seed data."""
-    test = dd.get_json("tests/", engagement__product__prod_type=ptypes[suite], limit=1)["results"][0]
+    if test is None:
+        test = dd.get_json("tests/", engagement__product__prod_type=ptypes[suite],
+                           limit=1)["results"][0]
     f = dd.post_json("findings/", {
         "test": test["id"], "found_by": [test["test_type"]],
         "title": "e2e throwaway %s" % uuid.uuid4().hex[:8], "severity": "Low",
@@ -295,6 +297,7 @@ def test_partial_permission_loss_not_tombstoned(dd, ptypes, caplog):
             re.match(r"^(\d+) findings in products not visible to the sync user were not "
                      r"tombstoned", r.getMessage()) for r in caplog.records) if m]
         assert counts == [sizes[hidden_suite]], (hidden_suite, counts)
+        assert len([r for r in caplog.records if "has no global role" in r.getMessage()]) == 1
     finally:
         if not global_roles(dd, user["id"]):
             dd.post_json("global_roles/", {"user": user["id"], "role": roles["Reader"]})
@@ -302,6 +305,54 @@ def test_partial_permission_loss_not_tombstoned(dd, ptypes, caplog):
             dd.call("DELETE", "product_type_members/%d/" % m["id"], ok=(404,))
         run_sync("full")
         assert st.live_count() == live
+
+
+def _product_gone(dd, pid, timeout=60):
+    deadline = time.time() + timeout
+    while dd.call("GET", "products/%d/" % pid, ok=(404,)).status_code != 404:
+        assert time.time() < deadline, "product %d still exists after DELETE" % pid
+        time.sleep(1)
+
+
+def test_deleted_product_findings_tombstoned(dd, ptypes):
+    """R15: with dd_sync's global Reader, a deleted Product's findings (now 404 and in a
+    product nobody sees) are tombstoned by the full sync."""
+    name = os.environ["DD_SYNC_USER"]
+    uid = next(u for u in dd.list("users/", username=name) if u["username"] == name)["id"]
+    assert global_roles(dd, uid), "dd_sync must have its global Reader role"
+    tag = uuid.uuid4().hex[:8]
+    today = date.today().isoformat()
+    product = dd.post_json("products/", {
+        "name": "e2e-throwaway-%s" % tag, "prod_type": ptypes["gateway"],
+        "description": "Created and deleted by tests/integration/test_e2e_sync.py"})
+    deleted = False
+    try:
+        eng = dd.post_json("engagements/", {
+            "name": "e2e-throwaway-%s-repo" % tag, "product": product["id"],
+            "engagement_type": "CI/CD", "status": "In Progress",
+            "target_start": today, "target_end": today})
+        test_type = next(t for t in dd.list("test_types/", name="Trivy Scan")
+                         if t["name"] == "Trivy Scan")
+        test = dd.post_json("tests/", {
+            "engagement": eng["id"], "test_type": test_type["id"], "title": "Trivy Scan",
+            "target_start": today + "T00:00:00Z", "target_end": today + "T00:00:00Z"})
+        fids = [throwaway_finding(dd, ptypes, test=test) for _ in range(2)]
+        run_sync("incremental")
+        assert all(len(view_row(f)) == 1 for f in fids)
+
+        dd.call("DELETE", "products/%d/" % product["id"])
+        _product_gone(dd, product["id"])
+        deleted = True
+        assert all(dd.call("GET", "findings/%d/" % f, ok=(404,)).status_code == 404
+                   for f in fids)
+        result = run_sync("full")
+        assert result.tombstoned >= 2
+        assert all(view_row(f) == [] for f in fids)
+    finally:
+        if not deleted:
+            dd.call("DELETE", "products/%d/" % product["id"], ok=(404,))
+            _product_gone(dd, product["id"])
+            run_sync("full")
 
 
 # ---------------------------------------------------------------- DefectDojo behaviour pins
