@@ -187,10 +187,14 @@ def upsert_dashboard(cfg: dict, table, viewer_roles: list) -> None:
          {"query_mode": "aggregate", "groupby": ["division", "product_suite", "repo"],
           "metrics": ["count"], "adhoc_filters": [_eq("status", "open")],
           "order_desc": True, "timeseries_limit_metric": "count", "row_limit": 50}),
+        # Aggregate mode (GROUP BY every column, one row per finding because finding_link
+        # contains the id): Superset 6.1's raw mode does not expand calculated columns on
+        # ClickHouse (it re-renders `col` as "col" and the lookup misses), aggregate mode does.
         ("Findings to review", "table",
-         {"query_mode": "raw", "adhoc_filters": [_eq("status", "open")],
-          "all_columns": ["finding_link", "severity", "title", "product_suite", "product",
-                          "repo", "defect_type", "found_at"],
+         {"query_mode": "aggregate", "adhoc_filters": [_eq("status", "open")],
+          "groupby": ["finding_link", "severity", "title", "product_suite", "product",
+                      "repo", "defect_type", "found_at"],
+          "metrics": [],
           "order_by_cols": ['["severity_rank", true]', '["found_at", true]'],
           "allow_render_html": True, "row_limit": 1000}),
     ]
