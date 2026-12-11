@@ -129,8 +129,8 @@ def _full(s: Settings, dd: DefectDojoClient, store: Store, now: datetime,
     if len(gone) < len(candidates):
         log.warning("%d findings missed by paging still exist in DefectDojo; not tombstoned",
                     len(candidates) - len(gone))
-    # DefectDojo answers 404 for a finding the caller cannot see. With a global role the
-    # sync user sees everything, so a 404 is a deletion (deleted Products included).
+    # DefectDojo answers 404 for a finding the caller cannot see. With a global role (or as
+    # a superuser) the sync user sees everything, so a 404 is a deletion (deleted Products included).
     # Without one, a 404 only means "deleted" when the finding's product is visible to the
     # sync user; the rest (incl. deleted Products) stay until the role is fixed (same
     # division, so no leak).

@@ -94,3 +94,16 @@ def test_payments_manager_scoped():
     suites = {f["related_fields"]["test"]["engagement"]["product"]["prod_type"]["name"]
               for f in findings}
     assert suites <= {"gateway", "billing", "fraud"}, suites
+
+
+@pytest.mark.parametrize("username, password_var, expected", [
+    (os.environ.get("DD_ADMIN_USER", "admin"), "DD_ADMIN_PASSWORD", True),  # superuser, no global role
+    (os.environ.get("DD_SYNC_USER", "dd_sync"), "DD_SYNC_PASSWORD", True),  # global Reader
+    ("payments_manager", "DD_DEMO_USER_PASSWORD", False),                   # product type member only
+])
+def test_has_global_role_real_defectdojo(username, password_var, expected):
+    from dd_sync.defectdojo import DefectDojoClient
+    from dd_sync.http import make_session
+
+    token = session_for(username, password_var).headers["Authorization"].split(" ", 1)[1]
+    assert DefectDojoClient(API, token, make_session(True)).has_global_role() is expected

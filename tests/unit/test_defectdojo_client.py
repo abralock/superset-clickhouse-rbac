@@ -160,6 +160,14 @@ def test_has_global_role_false(fake_dd, global_role):
     assert client(fake_dd).has_global_role() is False
 
 
+@pytest.mark.parametrize("global_role", [None, "absent"])
+def test_has_global_role_superuser_true(fake_dd, global_role):
+    """A superuser sees every Product even without a global role (e.g. the admin)."""
+    fake_dd.global_role = global_role
+    fake_dd.is_superuser = True
+    assert client(fake_dd).has_global_role() is True
+
+
 def test_has_global_role_absent_key_false(fake_dd):
     fake_dd.global_role = "absent"
     assert client(fake_dd).has_global_role() is False

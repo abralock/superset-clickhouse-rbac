@@ -24,6 +24,7 @@ class FakeDD:
         # setup; None = no global role; "absent" = key missing from the response.
         self.global_role = {"id": 1, "user": 2, "group": None, "role": 5}
         self.status_on_user_profile = None
+        self.is_superuser = False  # /api/v2/user_profile/ user.is_superuser
         self.requests = []       # [{"method", "path", "query", "headers", "body"}]
         self.pages_served = 0
         self._lock = threading.Lock()
@@ -97,7 +98,8 @@ class FakeDD:
                 if parts.path == "/api/v2/user_profile/":
                     if fake.status_on_user_profile is not None:
                         return self._send(fake.status_on_user_profile, {"detail": "boom"})
-                    profile = {"user": {"id": 2, "username": "dd_sync"},
+                    profile = {"user": {"id": 2, "username": "dd_sync",
+                                        "is_superuser": fake.is_superuser},
                                "user_contact_info": None, "dojo_group_member": [],
                                "product_type_member": [], "product_member": []}
                     if fake.global_role != "absent":

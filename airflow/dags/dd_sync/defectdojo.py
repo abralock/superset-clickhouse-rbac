@@ -69,13 +69,18 @@ class DefectDojoClient:
         return True
 
     def has_global_role(self) -> bool:
-        """True when the token's user has a global role (then it sees every Product).
+        """True when the token's user sees every Product: a global role, or a superuser.
 
         GET /api/v2/user_profile/: `global_role` is null/absent without one, else an object
-        with a `role`. Errors raise: callers must not guess about visibility."""
+        with a `role`; `user.is_superuser` is true for superusers (who see everything without
+        a global role). Errors raise: callers must not guess about visibility."""
         resp = self.session.get(self.base_url + "/api/v2/user_profile/", timeout=TIMEOUT)
         resp.raise_for_status()
-        global_role = resp.json().get("global_role")
+        body = resp.json()
+        user = body.get("user")
+        if isinstance(user, dict) and user.get("is_superuser") is True:
+            return True
+        global_role = body.get("global_role")
         return isinstance(global_role, dict) and global_role.get("role") is not None
 
     def products(self) -> Dict[int, Tuple[str, int]]:
