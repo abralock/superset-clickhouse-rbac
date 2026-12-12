@@ -1,7 +1,9 @@
 # TEST ONLY: a real DefectDojo 2.40.3 to demonstrate and test the sync end to end.
-# The DefectDojo images are not shipped or scanned (not in `make scan` / `make save` / the release).
-# Inside the air gap, set DD_DJANGO_IMAGE / DD_NGINX_IMAGE in .env to the copies in the internal
-# registry (the ones the corporate DefectDojo runs), or point .env at a test DefectDojo instead.
+# It runs the hardened repo-scan-defectdojo / repo-scan-defectdojo-nginx images (built from
+# docker/defectdojo*, gated by `make scan-defectdojo`, shipped separately by `make save-defectdojo`;
+# they are not part of `make save` (that tarball holds the four main images).
+# Set DD_DJANGO_IMAGE / DD_NGINX_IMAGE in .env to use other copies (e.g. an internal registry),
+# or point .env at a test DefectDojo instance instead.
 #
 # Merged into the main project (same default network, so the sync reaches it
 # as http://defectdojo-nginx:8080):
@@ -15,7 +17,7 @@
 # The DefectDojo images are published for linux/amd64 only (emulated on arm64).
 
 x-dd-django: &dd-django
-  image: ${DD_DJANGO_IMAGE:-defectdojo/defectdojo-django:2.40.3}
+  image: ${DD_DJANGO_IMAGE:-${IMAGE_REGISTRY:-ghcr.io/abralock}/repo-scan-defectdojo:${IMAGE_TAG:-latest}}
   platform: linux/amd64
   profiles: ["defectdojo"]
   environment: &dd-env
@@ -34,7 +36,10 @@ x-dd-django: &dd-django
 
 services:
   defectdojo-nginx:
-    image: ${DD_NGINX_IMAGE:-defectdojo/defectdojo-nginx:2.40.3}
+    image: ${DD_NGINX_IMAGE:-${IMAGE_REGISTRY:-ghcr.io/abralock}/repo-scan-defectdojo-nginx:${IMAGE_TAG:-latest}}
+    build:
+      context: docker/defectdojo-nginx
+      platforms: [linux/amd64]
     platform: linux/amd64
     profiles: ["defectdojo"]
     environment:
@@ -65,6 +70,9 @@ services:
 
   dd-initializer:
     <<: *dd-django
+    build:
+      context: docker/defectdojo
+      platforms: [linux/amd64]
     entrypoint: ["/wait-for-it.sh", "dd-postgres:5432", "-t", "30", "--", "/entrypoint-initializer.sh"]
     environment:
       <<: *dd-env

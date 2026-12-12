@@ -1,0 +1,27 @@
+{
+    "findings": [
+        {
+            "title": "SMOKE-1 Hard-Coded Credential in Config Loader",
+            "description": "Synthetic finding imported by tests/integration/test_defectdojo_smoke.py and deleted again.",
+            "severity": "High",
+            "file_path": "src/config/loader.py",
+            "line": 42,
+            "static_finding": true,
+            "unique_id_from_tool": "smoke-1"
+        },
+        {
+            "title": "SMOKE-2 Outdated TLS Library",
+            "description": "Synthetic finding imported by tests/integration/test_defectdojo_smoke.py and deleted again.",
+            "severity": "Medium",
+            "component_name": "openssl",
+            "component_version": "1.1.1",
+            "unique_id_from_tool": "smoke-2"
+        },
+        {
+            "title": "SMOKE-3 Missing Security Header",
+            "description": "Synthetic finding imported by tests/integration/test_defectdojo_smoke.py and deleted again.",
+            "severity": "Low",
+            "unique_id_from_tool": "smoke-3"
+        }
+    ]
+}

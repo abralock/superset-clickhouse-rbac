@@ -5,13 +5,15 @@ DD_PORT  ?= $(or $(shell grep -E '^DD_PORT=' .env 2>/dev/null | cut -d= -f2),808
 AIRFLOW_PORT ?= $(or $(shell grep -E '^AIRFLOW_PORT=' .env 2>/dev/null | cut -d= -f2),8082)
 AIRFLOW_IMAGE ?= $(or $(shell grep -E '^AIRFLOW_IMAGE=' .env 2>/dev/null | cut -d= -f2-),apache/airflow:2.10.5)
 IMAGES   := superset-clickhouse repo-scan-clickhouse repo-scan-postgres repo-scan-valkey
+# Hardened images of the test-only DefectDojo (amd64 only; separate gate and tarball)
+DD_IMAGES := repo-scan-defectdojo repo-scan-defectdojo-nginx
 TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
             -v $(CURDIR):/src:ro aquasec/trivy:0.77.0
 
-.PHONY: up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-repo logs save sync sync-full \
+.PHONY: defectdojo-check-worker up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-defectdojo scan-repo logs save save-defectdojo sync sync-full \
         defectdojo-up defectdojo-seed defectdojo-down airflow-demo dag-check
 
-# Test-only DefectDojo 2.40.3 (its images are never in IMAGES, scan or save).
+# Test-only DefectDojo 2.40.3 (hardened images: DD_IMAGES, own scan/save targets).
 DDCOMPOSE   := docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo
 DD_SERVICES := dd-postgres dd-redis dd-initializer dd-uwsgi dd-celerybeat dd-celeryworker defectdojo-nginx
 
@@ -20,8 +22,9 @@ TESTPY   := docker run --rm --network repo-scan-dashboard_default --env-file .en
 .env:
 	cp .env.example .env
 
-build: .env           ## Build all four images
+build: .env           ## Build the four images and the two test-DefectDojo images (amd64, slow on Apple Silicon)
 	$(COMPOSE) build
+	$(DDCOMPOSE) build dd-initializer defectdojo-nginx
 
 up: .env              ## Start the stack (http://localhost:8088)
 	$(COMPOSE) up -d --wait
@@ -50,10 +53,21 @@ rbac-prod:            ## Apply superset/rbac.yaml without demo users
 verify:               ## Check RLS end to end for every demo user
 	$(COMPOSE) exec -T superset python /app/rbac/verify_rls.py
 
-scan: scan-images scan-repo  ## Vulnerability gate: 0 fixable HIGH/CRITICAL, no secrets/misconfig
+scan: scan-images scan-repo  ## Vulnerability gate: 0 fixable HIGH/CRITICAL, no secrets/misconfig (+ DefectDojo images if loaded)
+	@if docker image inspect $(foreach i,$(DD_IMAGES),$(REGISTRY)/$(i):$(TAG)) >/dev/null 2>&1; then \
+	  $(MAKE) --no-print-directory scan-defectdojo; \
+	else \
+	  echo "skipped: test-only DefectDojo images not loaded (scan them with make scan-defectdojo)"; \
+	fi
 
 scan-images:          ## Trivy: fail on fixable HIGH/CRITICAL in any image
 	@set -e; for i in $(IMAGES); do \
+	  echo "== $(REGISTRY)/$$i:$(TAG)"; \
+	  $(TRIVY) image -q --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 $(REGISTRY)/$$i:$(TAG); \
+	done
+
+scan-defectdojo:      ## Trivy: same gate for the two hardened test-DefectDojo images
+	@set -e; for i in $(DD_IMAGES); do \
 	  echo "== $(REGISTRY)/$$i:$(TAG)"; \
 	  $(TRIVY) image -q --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 $(REGISTRY)/$$i:$(TAG); \
 	done
@@ -68,6 +82,11 @@ save:                 ## Export all four images (amd64) to one tarball for the a
 	@for i in $(IMAGES); do docker pull --platform linux/amd64 $(REGISTRY)/$$i:$(TAG); done
 	docker save $(foreach i,$(IMAGES),$(REGISTRY)/$(i):$(TAG)) | gzip > airgap-images-amd64.tar.gz
 	@echo "copy airgap-images-amd64.tar.gz across, then: gunzip -c airgap-images-amd64.tar.gz | docker load"
+
+save-defectdojo:      ## Export the two hardened test-DefectDojo images (amd64) for the air gap
+	@for i in $(DD_IMAGES); do docker pull --platform linux/amd64 $(REGISTRY)/$$i:$(TAG); done
+	docker save $(foreach i,$(DD_IMAGES),$(REGISTRY)/$(i):$(TAG)) | gzip > airgap-defectdojo-amd64.tar.gz
+	@echo "copy airgap-defectdojo-amd64.tar.gz across, then: gunzip -c airgap-defectdojo-amd64.tar.gz | docker load"
 
 sync:                 ## Incremental DefectDojo -> ClickHouse sync (profile "sync")
 	$(COMPOSE) run --rm dd-sync incremental
@@ -97,6 +116,9 @@ defectdojo-up: .env   ## Test only: start DefectDojo 2.40.3 and wait for its API
 	done; \
 	echo "DefectDojo not ready within 900 s; dd-initializer logs:"; \
 	$(DDCOMPOSE) logs --no-color --tail 200 dd-initializer; exit 1
+
+defectdojo-check-worker:  ## Test only: fail unless the DefectDojo Celery worker answers a ping (runs on the upgraded libraries)
+	$(DDCOMPOSE) exec -T dd-celeryworker celery --app=dojo inspect ping --timeout 20
 
 defectdojo-seed:      ## Test only: idempotent mock data + users in DefectDojo
 	$(DDCOMPOSE) run --rm dd-seed
