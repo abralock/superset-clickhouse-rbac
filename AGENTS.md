@@ -142,9 +142,9 @@ tests/perf/view_bench.sh          benchmark of the view at 1M/5M findings (not r
 superset/rbac.yaml                *** the access model: divisions, roles, users ***
 superset/setup_rbac.py            applies rbac.yaml to Superset (idempotent); also builds the dashboard
 superset/verify_rls.py            proves each user sees exactly the right rows
-.github/workflows/ci.yml               build + vulnerability gate + end-to-end RLS test; job `defectdojo-images` gates the two DefectDojo images
+.github/workflows/ci.yml               build + vulnerability gate + end-to-end RLS test; job `defectdojo-images` gates the two DefectDojo images, job `airflow-image` the Airflow image
 .github/workflows/defectdojo-unittests.yml   DefectDojo's unit tests on the hardened image vs the upstream baseline (§8)
-.github/workflows/release.yml     publishes six images to ghcr.io + air-gap bundle (two tarballs for images)
+.github/workflows/release.yml     publishes seven images to ghcr.io + air-gap bundle (three image tarballs: production, DefectDojo, Airflow)
 ```
 
 Inside the Superset image:
@@ -611,7 +611,7 @@ Demo users exist only for testing. In production, run `setup_rbac.py --no-demo-u
 
 | Variable | Meaning |
 |---|---|
-| `IMAGE_REGISTRY`, `IMAGE_TAG` | where to pull the four images (and the two test DefectDojo images) from (change to your internal mirror) |
+| `IMAGE_REGISTRY`, `IMAGE_TAG` | where to pull the four images (and the test images: two DefectDojo, `repo-scan-airflow`) from (change to your internal mirror) |
 | `DD_DJANGO_IMAGE`, `DD_NGINX_IMAGE` | test DefectDojo only. **Leave empty**: the defaults are `${IMAGE_REGISTRY}/repo-scan-defectdojo:${IMAGE_TAG}` and `.../repo-scan-defectdojo-nginx:${IMAGE_TAG}`. Set them only to use other copies (internal registry). A value left over in `.env` silently overrides the hardened images |
 | `SUPERSET_SECRET_KEY` | **must** be a long random secret; never reuse the example |
 | `SUPERSET_ADMIN_USER/PASSWORD/EMAIL` | initial admin |
