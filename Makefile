@@ -139,5 +139,34 @@ airflow-demo: .env    ## Dev Airflow 2.10 with the sync DAGs (http://localhost:$
 	echo "Airflow did not answer within 300 s; logs:"; \
 	$(AFCOMPOSE) logs --no-color --tail 200 airflow; exit 1
 
-dag-check:            ## Parse the DAGs in the real Airflow 2.10 image (AIRFLOW_IMAGE)
-	docker run --rm -v $(CURDIR)/airflow/dags:/opt/airflow/dags:ro $(AIRFLOW_IMAGE) bash -c "airflow db migrate >/dev/null 2>&1 && python -c \"from airflow.models import DagBag; d=DagBag('/opt/airflow/dags', include_examples=False); assert not d.import_errors, d.import_errors; assert {'defectdojo_sync_incremental','defectdojo_sync_full'} <= set(d.dag_ids), d.dag_ids; print('dag-check OK')\""
+# Parses airflow/dags like the Airflow dag processor does (3.x: BundleDagBag puts the folder on sys.path;
+# 2.10: DagBag) and fails on import errors, on missing/extra DAG ids and on any warning raised from a file
+# in airflow/dags (e.g. DeprecatedImportWarning on Airflow 3).
+define DAG_CHECK_PY
+import os, warnings
+import airflow
+try:
+    from airflow.dag_processing.dagbag import BundleDagBag
+    bag = lambda f: BundleDagBag(f, bundle_path=f)
+except ImportError:
+    from airflow.models import DagBag
+    bag = lambda f: DagBag(f, include_examples=False)
+F = '/opt/airflow/dags'
+# Airflow is imported first: its logging setup replaces warnings.showwarning, which would undo record=True.
+with warnings.catch_warnings(record=True) as rec:
+    warnings.simplefilter('always')
+    d = bag(F)
+ours = {'%s:%s: %s: %s' % (w.filename, w.lineno, w.category.__name__, w.message)
+        for w in rec if os.path.realpath(w.filename).startswith(F + '/')}
+ours |= {x for k, v in d.captured_warnings.items() if k.startswith(F + '/') for x in v}
+ours = sorted(ours)
+assert not d.import_errors, d.import_errors
+assert not ours, 'warnings from the DAG folder:\n' + '\n'.join(ours)
+assert set(d.dag_ids) == {'defectdojo_sync_incremental', 'defectdojo_sync_full'}, d.dag_ids
+print('dag-check OK (Airflow %s)' % airflow.__version__)
+endef
+export DAG_CHECK_PY
+
+dag-check:            ## Parse the DAGs in AIRFLOW_IMAGE (Airflow 3.4 or 2.10); fails on warnings from our DAGs
+	docker run --rm -e DAG_CHECK_PY -e AIRFLOW__CORE__LOAD_EXAMPLES=False -v $(CURDIR)/airflow/dags:/opt/airflow/dags:ro $(AIRFLOW_IMAGE) \
+	  bash -c 'airflow db migrate >/dev/null 2>&1 || { echo "airflow db migrate failed"; exit 1; }; python -c "$$DAG_CHECK_PY"'
