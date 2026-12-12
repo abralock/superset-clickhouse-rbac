@@ -3,14 +3,17 @@ REGISTRY ?= $(shell grep -E '^IMAGE_REGISTRY=' .env 2>/dev/null | cut -d= -f2 ||
 TAG      ?= $(shell grep -E '^IMAGE_TAG=' .env 2>/dev/null | cut -d= -f2 || echo latest)
 DD_PORT  ?= $(or $(shell grep -E '^DD_PORT=' .env 2>/dev/null | cut -d= -f2),8080)
 AIRFLOW_PORT ?= $(or $(shell grep -E '^AIRFLOW_PORT=' .env 2>/dev/null | cut -d= -f2),8082)
-AIRFLOW_IMAGE ?= $(or $(shell grep -E '^AIRFLOW_IMAGE=' .env 2>/dev/null | cut -d= -f2-),apache/airflow:2.10.5)
 IMAGES   := superset-clickhouse repo-scan-clickhouse repo-scan-postgres repo-scan-valkey
 # Hardened images of the test-only DefectDojo (amd64 only; separate gate and tarball)
 DD_IMAGES := repo-scan-defectdojo repo-scan-defectdojo-nginx
+# Hardened image of the test-only Airflow 3 sandbox (amd64 + arm64; separate gate and tarball)
+AF_IMAGES := repo-scan-airflow
+# Airflow image for airflow-demo / dag-check: .env AIRFLOW_IMAGE, else the hardened image
+AIRFLOW_IMAGE ?= $(or $(shell grep -E '^AIRFLOW_IMAGE=' .env 2>/dev/null | cut -d= -f2-),$(REGISTRY)/repo-scan-airflow:$(TAG))
 TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
             -v $(CURDIR):/src:ro aquasec/trivy:0.77.0
 
-.PHONY: defectdojo-check-worker up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-defectdojo scan-repo logs save save-defectdojo sync sync-full \
+.PHONY: defectdojo-check-worker up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-defectdojo scan-airflow scan-repo logs save save-defectdojo save-airflow sync sync-full \
         defectdojo-up defectdojo-seed defectdojo-down airflow-demo dag-check
 
 # Test-only DefectDojo 2.40.3 (hardened images: DD_IMAGES, own scan/save targets).
@@ -22,9 +25,11 @@ TESTPY   := docker run --rm --network repo-scan-dashboard_default --env-file .en
 .env:
 	cp .env.example .env
 
-build: .env           ## Build the four images and the two test-DefectDojo images (amd64, slow on Apple Silicon)
+build: .env           ## Build the four images, the two test-DefectDojo images (amd64, slow on Apple Silicon) and the test Airflow image
 	$(COMPOSE) build
 	$(DDCOMPOSE) build dd-initializer defectdojo-nginx
+	@# AIRFLOW_IMAGE emptied: an old .env with AIRFLOW_IMAGE=apache/airflow:2.10.5 must not get our build under that tag.
+	AIRFLOW_IMAGE= $(AFCOMPOSE) build airflow
 
 up: .env              ## Start the stack (http://localhost:8088)
 	$(COMPOSE) up -d --wait
@@ -53,11 +58,16 @@ rbac-prod:            ## Apply superset/rbac.yaml without demo users
 verify:               ## Check RLS end to end for every demo user
 	$(COMPOSE) exec -T superset python /app/rbac/verify_rls.py
 
-scan: scan-images scan-repo  ## Vulnerability gate: 0 fixable HIGH/CRITICAL, no secrets/misconfig (+ DefectDojo images if loaded)
+scan: scan-images scan-repo  ## Vulnerability gate: 0 fixable HIGH/CRITICAL, no secrets/misconfig (+ DefectDojo/Airflow images if loaded)
 	@if docker image inspect $(foreach i,$(DD_IMAGES),$(REGISTRY)/$(i):$(TAG)) >/dev/null 2>&1; then \
 	  $(MAKE) --no-print-directory scan-defectdojo; \
 	else \
 	  echo "skipped: test-only DefectDojo images not loaded (scan them with make scan-defectdojo)"; \
+	fi
+	@if docker image inspect $(foreach i,$(AF_IMAGES),$(REGISTRY)/$(i):$(TAG)) >/dev/null 2>&1; then \
+	  $(MAKE) --no-print-directory scan-airflow; \
+	else \
+	  echo "skipped: test-only Airflow image not loaded (scan it with make scan-airflow)"; \
 	fi
 
 scan-images:          ## Trivy: fail on fixable HIGH/CRITICAL in any image
@@ -69,6 +79,14 @@ scan-images:          ## Trivy: fail on fixable HIGH/CRITICAL in any image
 scan-defectdojo:      ## Trivy: same gate for the two hardened test-DefectDojo images
 	@set -e; for i in $(DD_IMAGES); do \
 	  echo "== $(REGISTRY)/$$i:$(TAG)"; \
+	  $(TRIVY) image -q --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 $(REGISTRY)/$$i:$(TAG); \
+	done
+
+scan-airflow:         ## Trivy: same gate for the hardened test-Airflow image; fails if it is not loaded
+	@set -e; for i in $(AF_IMAGES); do \
+	  echo "== $(REGISTRY)/$$i:$(TAG)"; \
+	  docker image inspect $(REGISTRY)/$$i:$(TAG) >/dev/null 2>&1 || \
+	    { echo "image $(REGISTRY)/$$i:$(TAG) not loaded: make build, or load airgap-airflow-amd64.tar.gz"; exit 1; }; \
 	  $(TRIVY) image -q --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 $(REGISTRY)/$$i:$(TAG); \
 	done
 
@@ -87,6 +105,11 @@ save-defectdojo:      ## Export the two hardened test-DefectDojo images (amd64) 
 	@for i in $(DD_IMAGES); do docker pull --platform linux/amd64 $(REGISTRY)/$$i:$(TAG); done
 	docker save $(foreach i,$(DD_IMAGES),$(REGISTRY)/$(i):$(TAG)) | gzip > airgap-defectdojo-amd64.tar.gz
 	@echo "copy airgap-defectdojo-amd64.tar.gz across, then: gunzip -c airgap-defectdojo-amd64.tar.gz | docker load"
+
+save-airflow:         ## Export the hardened test-Airflow image (amd64) for the air gap
+	@for i in $(AF_IMAGES); do docker pull --platform linux/amd64 $(REGISTRY)/$$i:$(TAG); done
+	docker save $(foreach i,$(AF_IMAGES),$(REGISTRY)/$(i):$(TAG)) | gzip > airgap-airflow-amd64.tar.gz
+	@echo "copy airgap-airflow-amd64.tar.gz across, then: gunzip -c airgap-airflow-amd64.tar.gz | docker load"
 
 sync:                 ## Incremental DefectDojo -> ClickHouse sync (profile "sync")
 	$(COMPOSE) run --rm dd-sync incremental
@@ -128,15 +151,30 @@ defectdojo-down:      ## Test only: stop DefectDojo, keep its data
 
 AFCOMPOSE := docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow
 
-airflow-demo: .env    ## Dev Airflow 2.10 with the sync DAGs (http://localhost:$${AIRFLOW_PORT:-8082}, admin / AIRFLOW_ADMIN_PASSWORD)
+AIRFLOW_WAIT ?= 300
+airflow-demo: .env    ## Dev Airflow (hardened 3.4.1, or AIRFLOW_IMAGE) with the sync DAGs (http://localhost:$${AIRFLOW_PORT:-8082}, admin / AIRFLOW_ADMIN_PASSWORD)
 	$(AFCOMPOSE) up -d airflow
-	@echo "waiting for http://localhost:$(AIRFLOW_PORT)/health (timeout 300 s)"
-	@deadline=$$(( $$(date +%s) + 300 )); \
+	@# Airflow 3 answers /api/v2/monitor/health with HTTP 200 even while the scheduler is down: only the
+	@# body counts (metadatabase and scheduler "status":"healthy"). Airflow 2.10 has no /api/v2 (404):
+	@# then /health, whose body has the same two entries.
+	@echo "waiting for metadatabase + scheduler healthy at http://localhost:$(AIRFLOW_PORT)/api/v2/monitor/health (2.10: /health), timeout $(AIRFLOW_WAIT) s"
+	@base=http://localhost:$(AIRFLOW_PORT); deadline=$$(( $$(date +%s) + $(AIRFLOW_WAIT) )); \
 	while [ $$(date +%s) -lt $$deadline ]; do \
-	  if curl -fs -o /dev/null -m 5 http://localhost:$(AIRFLOW_PORT)/health; then echo "Airflow is up"; exit 0; fi; \
+	  url=$$base/api/v2/monitor/health; \
+	  out=$$(curl -s -m 5 -w '\n%{http_code}' $$url || true); code=$$(printf '%s' "$$out" | tail -n 1); \
+	  if [ "$$code" = 404 ]; then \
+	    url=$$base/health; out=$$(curl -s -m 5 -w '\n%{http_code}' $$url || true); code=$$(printf '%s' "$$out" | tail -n 1); \
+	  fi; \
+	  body=$$(printf '%s' "$$out" | sed '$$d' | tr -d ' \t\r\n'); \
+	  db=$$(printf '%s' "$$body" | grep -o '"metadatabase":{[^}]*}' || true); \
+	  sch=$$(printf '%s' "$$body" | grep -o '"scheduler":{[^}]*}' || true); \
+	  case "$$db" in *'"status":"healthy"'*) \
+	    case "$$sch" in *'"status":"healthy"'*) echo "Airflow is up ($$url HTTP $$code): $$db $$sch"; exit 0;; esac;; \
+	  esac; \
+	  case "$$code" in 000|"") ;; *) echo "not ready yet ($$url HTTP $$code): $${db:-no metadatabase status} $${sch:-no scheduler status}";; esac; \
 	  sleep 5; \
 	done; \
-	echo "Airflow did not answer within 300 s; logs:"; \
+	echo "Airflow not healthy within $(AIRFLOW_WAIT) s; logs:"; \
 	$(AFCOMPOSE) logs --no-color --tail 200 airflow; exit 1
 
 # Parses airflow/dags like the Airflow dag processor does (3.x: BundleDagBag puts the folder on sys.path;
