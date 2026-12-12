@@ -17,10 +17,14 @@
 # TEST_LABEL (default `unittests`) narrows the run, e.g. for debugging the
 # runner: `unittests.test_utils`.
 #
-# The image runs as its own user (uid 1001 for upstream and hardened). Celery
-# tasks run in-process: the unit tests never need a broker (upstream CI unsets
-# DD_CELERY_BROKER_URL as well). PYTHONWARNINGS=error from upstream CI is not
-# set: a deprecation warning of an upgraded library is not a functional failure.
+# Environment as in upstream's unit-test CI (docker-compose.override.unit_tests_cicd.yml
+# of 2.40.3): DD_DEBUG=True, DD_LOG_LEVEL=ERROR, the default sqla+sqlite Celery
+# broker (no Redis; its file moved to /tmp: the default URL
+# sqla+sqlite:///dojo.celerydb.sqlite is relative to /app, which upstream CI
+# bind-mounts writable but which uid 1001 cannot write in the image), and a go-httpbin container reachable as
+# `webhook.endpoint` for the webhook notification tests. The image runs as its own user (uid 1001
+# for upstream and hardened). Upstream's PYTHONWARNINGS=error is NOT set: a
+# deprecation warning of an upgraded library is not a functional failure.
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
@@ -37,10 +41,13 @@ pg_image="${PG_IMAGE:-${IMAGE_REGISTRY:-ghcr.io/abralock}/repo-scan-postgres:${I
 name="ddut-$$-$RANDOM"
 net="$name-net"
 db="$name-db"
+web="$name-webhook"
 app="$name-app"
+# Same image and digest as upstream's unit-test CI (2.40.3).
+webhook_image="mccutchen/go-httpbin:v2.15.0@sha256:24528cf5229d0b70065ac27e6c9e4d96f5452a84a3ce4433e56573c18d96827a"
 
 cleanup() {
-    docker rm -f "$app" "$db" >/dev/null 2>&1 || true
+    docker rm -f "$app" "$web" "$db" >/dev/null 2>&1 || true
     docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -53,6 +60,8 @@ docker network create "$net" >/dev/null
 docker run -d --name "$db" --network "$net" \
     -e POSTGRES_DB=defectdojo -e POSTGRES_USER=defectdojo -e POSTGRES_PASSWORD=defectdojo \
     "$pg_image" >/dev/null
+docker run -d --name "$web" --network "$net" --network-alias webhook.endpoint \
+    "$webhook_image" >/dev/null
 
 # The test runner creates and drops its own database test_defectdojo; the
 # POSTGRES_USER of the image is a superuser, so it may. /wait-for-it.sh runs
@@ -63,6 +72,9 @@ docker run --name "$app" --network "$net" \
     -e DD_DATABASE_URL="postgresql://defectdojo:defectdojo@$db:5432/defectdojo" \
     -e DD_SECRET_KEY=unit-tests-only-not-a-secret \
     -e DD_CREDENTIAL_AES_256_KEY=unit-tests-only-aes-key-00000000 \
+    -e DD_DEBUG=True \
+    -e DD_LOG_LEVEL=ERROR \
+    -e DD_CELERY_BROKER_URL=sqla+sqlite:////tmp/dojo.celerydb.sqlite \
     "$image" -c "/wait-for-it.sh $db:5432 -t 120 --strict \
         && cd /app && python manage.py migrate --no-input \
         && python manage.py test $labels -v 2 --no-input" \
