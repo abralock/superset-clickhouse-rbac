@@ -8,6 +8,7 @@
 # Hardening (0 fixable HIGH/CRITICAL, see AGENTS.md §8):
 #   * Debian packages upgraded to the latest security patches
 #   * vulnerable Python packages upgraded to exact pins (requirements-security.txt)
+#   * one library patch forced by the Django 5.2 upgrade (django-tagulous, below)
 # Upstream WORKDIR, ENTRYPOINT, CMD and entrypoint scripts are kept unchanged.
 #
 # The build fails in seconds if requirements-security.txt was reviewed for
@@ -48,8 +49,34 @@ RUN set -eux; \
         -r /tmp/requirements-security.txt; \
     rm -rf /root/.cache /tmp/wheels /tmp/requirements-security.txt
 
-# Checks. The settings need a secret key, an AES key and a database URL to load;
-# nothing here connects to the database. Values exist only for this RUN.
+# Patch forced by Django 5.2: django-tagulous 2.1.0 (DefectDojo's pin) wraps
+# django.core.serializers.python._get_model, which Django 5.2 replaced with
+# Deserializer._get_model_from_node. Unpatched, every `loaddata` fails with
+# AttributeError, including the one in migration dojo.0106_role_model, so a
+# fresh database cannot be migrated. Same fix as tagulous 2.2.0 and as the
+# tagulous fork DefectDojo 2.54 pins for its own move to Django 5.2. Each
+# replaced line is asserted, so another tagulous version fails the build here.
+RUN python - <<'EOF'
+import tagulous
+from pathlib import Path
+f = Path(tagulous.__file__).parent / "serializers" / "base.py"
+src = f.read_text()
+for old, new in [
+    ("    old_get_model = serializer._get_model\n",
+     "    old_get_model = serializer.Deserializer._get_model_from_node  # Django 5.2\n"),
+    ("    serializer._get_model = _get_model\n",
+     "    serializer.Deserializer._get_model_from_node = staticmethod(_get_model)  # Django 5.2\n"),
+]:
+    assert src.count(old) == 1, f"unexpected tagulous serializer layout in {f}; review the Django 5.2 patch"
+    src = src.replace(old, new)
+f.write_text(src)
+print("patched", f)
+EOF
+
+# Checks. The serializer line loads the tagulous serializers patched above, as
+# `loaddata` does. The settings need a secret key, an AES key and a database
+# URL to load; nothing here connects to the database. Values exist only for
+# this RUN.
 RUN set -eu; \
     pip check; \
     export PYTHONDONTWRITEBYTECODE=1 \
@@ -57,6 +84,7 @@ RUN set -eu; \
         DD_CREDENTIAL_AES_256_KEY=build-time-check-only-aes-key-00 \
         DD_DATABASE_URL=postgresql://check:check@127.0.0.1:5432/check; \
     python manage.py check; \
+    python manage.py shell -c 'from django.core import serializers; serializers.get_public_serializer_formats(); from django.core.serializers import python; python.Deserializer._get_model_from_node("dojo.role")'; \
     python manage.py makemigrations --check --dry-run
 
 USER 1001
