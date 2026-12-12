@@ -8,7 +8,9 @@
 # without `makemigrations` (`migrate`, then `manage.py test unittests -v 2`),
 # with the same environment for every image, and writes to OUTFILE the sorted,
 # unique ids of the failing/erroring tests, one per line, normalised from
-# Django's `test_name (module.Class.test_name)` to `module.Class.test_name`.
+# Django's `test_name (module.Class.test_name)` to `module.Class.test_name`
+# (a failing subTest keeps its description: `module.Class.test_name (param='v')`,
+# so a new failing subtest of a test that already fails is still new).
 # The full suite output goes to OUTFILE.log. Prints the suite's summary line
 # (`Ran N tests in ...`) and the wall time.
 #
@@ -19,12 +21,15 @@
 #
 # Environment as in upstream's unit-test CI (docker-compose.override.unit_tests_cicd.yml
 # of 2.40.3): DD_DEBUG=True, DD_LOG_LEVEL=ERROR, the default sqla+sqlite Celery
-# broker (no Redis; its file moved to /tmp: the default URL
-# sqla+sqlite:///dojo.celerydb.sqlite is relative to /app, which upstream CI
-# bind-mounts writable but which uid 1001 cannot write in the image), and a go-httpbin container reachable as
-# `webhook.endpoint` for the webhook notification tests. The image runs as its own user (uid 1001
-# for upstream and hardened). Upstream's PYTHONWARNINGS=error is NOT set: a
-# deprecation warning of an upgraded library is not a functional failure.
+# broker (no Redis), and a go-httpbin container reachable as `webhook.endpoint`
+# for the webhook notification tests.
+# Upstream CI bind-mounts the source checkout as a writable /app, and the suite
+# writes into it (the sqlite broker file, vcr cassettes under /app/unittests/vcr,
+# a scan file opened "r+"); in the image /app is owned by root, so the suite runs
+# as root, for every image alike. Running as uid 1001 is the smoke test's job.
+# Upstream's PYTHONWARNINGS=error is NOT set: a deprecation warning of an
+# upgraded library is not a functional failure. The docs/ tree is not in the
+# image, so test_parsers' documentation checks fail on every image.
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
@@ -68,13 +73,12 @@ docker run -d --name "$web" --network "$net" --network-alias webhook.endpoint \
 # without `-- CMD`: it would exec only the first word of CMD.
 set +e
 docker run --name "$app" --network "$net" \
-    --entrypoint bash \
+    --user 0:0 --entrypoint bash \
     -e DD_DATABASE_URL="postgresql://defectdojo:defectdojo@$db:5432/defectdojo" \
     -e DD_SECRET_KEY=unit-tests-only-not-a-secret \
     -e DD_CREDENTIAL_AES_256_KEY=unit-tests-only-aes-key-00000000 \
     -e DD_DEBUG=True \
     -e DD_LOG_LEVEL=ERROR \
-    -e DD_CELERY_BROKER_URL=sqla+sqlite:////tmp/dojo.celerydb.sqlite \
     "$image" -c "/wait-for-it.sh $db:5432 -t 120 --strict \
         && cd /app && python manage.py migrate --no-input \
         && python manage.py test $labels -v 2 --no-input" \
@@ -88,11 +92,13 @@ end=$(date +%s)
 #   ERROR: test_y (unittests.test_b.TestB.test_y) (param='v')   <- subTest
 #   ERROR: setUpClass (unittests.test_c.TestC)
 #   ERROR: unittests.tools.test_d (unittest.loader._FailedTest.unittests.tools.test_d)
-# The id is the first parenthesised group.
-sed -n -E 's/^(FAIL|ERROR): [^ ]+ \(([^)]+)\).*$/\2/p' "$log" | LC_ALL=C sort -u >"$outfile"
+# The id is the first parenthesised group plus whatever follows it (a subTest
+# description). The log can contain binary bytes (parser test output): -a / LC_ALL=C.
+LC_ALL=C sed -n -E 's/^(FAIL|ERROR): [^ ]+ \(([^)]+)\)(.*)$/\2\3/p' "$log" \
+    | LC_ALL=C sed -E 's/[[:space:]]+$//' | LC_ALL=C sort -u >"$outfile"
 
-summary=$(grep -E '^Ran [0-9]+ tests? in ' "$log" | tail -n 1 || true)
-result=$(grep -E '^(OK|FAILED)( \(.*\))?$' "$log" | tail -n 1 || true)
+summary=$(grep -a -E '^Ran [0-9]+ tests? in ' "$log" | tail -n 1 || true)
+result=$(grep -a -E '^(OK|FAILED)( \(.*\))?$' "$log" | tail -n 1 || true)
 echo "== container exit code $rc"
 echo "== ${summary:-no 'Ran N tests' summary} ${result}"
 echo "== failing/erroring test ids: $(wc -l <"$outfile" | tr -d ' ') -> $outfile (log: $log)"
