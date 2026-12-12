@@ -1,14 +1,15 @@
 name: release
 
 # Publishing a GitHub release (tag like v6.1.0-r1):
-#   1. builds each of the six images (four production, two DefectDojo for dev/CI),
+#   1. builds each of the seven images (four production, two DefectDojo and the Airflow image for dev/CI),
 #      scans it, and refuses to publish if Trivy finds any fixable HIGH/CRITICAL
 #      vulnerability
 #   2. pushes the images to ghcr.io/<owner>/<image>:{6.1.0-r1,latest}: amd64 + arm64
 #      for the four production images, amd64 only for the two DefectDojo images
 #      (their upstream images exist for amd64 only)
 #   3. attaches amd64 `docker save` bundles (airgap-images-amd64.tar.gz: the four
-#      production images; airgap-defectdojo-amd64.tar.gz: the two DefectDojo images)
+#      production images; airgap-defectdojo-amd64.tar.gz: the two DefectDojo images;
+#      airgap-airflow-amd64.tar.gz: the hardened Airflow image)
 #      + deploy files for the air gap
 on:
   release:
@@ -46,6 +47,10 @@ jobs:
           - name: repo-scan-valkey
             context: docker/valkey
             file: docker/valkey/Dockerfile
+            platforms: linux/amd64,linux/arm64
+          - name: repo-scan-airflow
+            context: docker/airflow
+            file: docker/airflow/Dockerfile
             platforms: linux/amd64,linux/arm64
           - name: repo-scan-defectdojo
             context: docker/defectdojo
@@ -143,9 +148,13 @@ jobs:
           done
           pull_all repo-scan-defectdojo repo-scan-defectdojo-nginx
           docker save "${dd_images[@]}" | gzip > airgap-defectdojo-amd64.tar.gz
+          # hardened Airflow image (dev/CI only): its own archive
+          af_images=("ghcr.io/${owner}/repo-scan-airflow:${tag}")
+          pull_all repo-scan-airflow
+          docker save "${af_images[@]}" | gzip > airgap-airflow-amd64.tar.gz
           # pin the bundle's .env.example to this exact release
           sed -i "s|^IMAGE_TAG=.*|IMAGE_TAG=${tag}|" .env.example
           tar czf deploy-bundle.tar.gz AGENTS.md README.md docs docker-compose.yml .env.example Makefile clickhouse superset docker \
             airflow defectdojo docker-compose.defectdojo.yml docker-compose.airflow.yml tests
-          sha256sum airgap-images-amd64.tar.gz airgap-defectdojo-amd64.tar.gz deploy-bundle.tar.gz > SHA256SUMS
-          gh release upload "$RELEASE_TAG" airgap-images-amd64.tar.gz airgap-defectdojo-amd64.tar.gz deploy-bundle.tar.gz SHA256SUMS --clobber
+          sha256sum airgap-images-amd64.tar.gz airgap-defectdojo-amd64.tar.gz airgap-airflow-amd64.tar.gz deploy-bundle.tar.gz > SHA256SUMS
+          gh release upload "$RELEASE_TAG" airgap-images-amd64.tar.gz airgap-defectdojo-amd64.tar.gz airgap-airflow-amd64.tar.gz deploy-bundle.tar.gz SHA256SUMS --clobber
