@@ -30,6 +30,9 @@
 # Upstream's PYTHONWARNINGS=error is NOT set: a deprecation warning of an
 # upgraded library is not a functional failure. The docs/ tree is not in the
 # image, so test_parsers' documentation checks fail on every image.
+# Before the tests, decode_vcr_cassettes.py stores the JIRA vcr cassettes with
+# decompressed bodies (vcrpy's decode_compressed_response, for every image):
+# the shipped gzip bodies cannot be replayed under urllib3 2 (see that file).
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
@@ -41,6 +44,7 @@ outfile=$2
 shift 2
 labels="${*:-unittests}"
 log="$outfile.log"
+here="$(cd "$(dirname "$0")" && pwd)"
 pg_image="${PG_IMAGE:-${IMAGE_REGISTRY:-ghcr.io/abralock}/repo-scan-postgres:${IMAGE_TAG:-latest}}"
 
 name="ddut-$$-$RANDOM"
@@ -74,6 +78,7 @@ docker run -d --name "$web" --network "$net" --network-alias webhook.endpoint \
 set +e
 docker run --name "$app" --network "$net" \
     --user 0:0 --entrypoint bash \
+    -v "$here/decode_vcr_cassettes.py:/opt/ddut/decode_vcr_cassettes.py:ro" \
     -e DD_DATABASE_URL="postgresql://defectdojo:defectdojo@$db:5432/defectdojo" \
     -e DD_SECRET_KEY=unit-tests-only-not-a-secret \
     -e DD_CREDENTIAL_AES_256_KEY=unit-tests-only-aes-key-00000000 \
@@ -81,6 +86,7 @@ docker run --name "$app" --network "$net" \
     -e DD_LOG_LEVEL=ERROR \
     "$image" -c "/wait-for-it.sh $db:5432 -t 120 --strict \
         && cd /app && python manage.py migrate --no-input \
+        && python /opt/ddut/decode_vcr_cassettes.py /app/unittests/vcr \
         && python manage.py test $labels -v 2 --no-input" \
     >"$log" 2>&1
 rc=$?
