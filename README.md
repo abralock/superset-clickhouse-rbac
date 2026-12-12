@@ -49,6 +49,8 @@ make up migrate defectdojo-up defectdojo-seed sync-full rbac verify
 make scan     # vulnerability + secret/misconfig gate (Trivy)
 ```
 
+Until the first release publishes the two DefectDojo images, `make defectdojo-up` builds them locally (slow under amd64 emulation on Apple Silicon).
+
 | Target | What it does |
 |---|---|
 | `make up` | start Superset, ClickHouse, Postgres, Valkey on http://localhost:8088 (builds images if needed) |
@@ -144,7 +146,7 @@ Alternatively set `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` to the internal registry'
 at a test instance of the corporate DefectDojo and load mock data with `defectdojo/seed.py --prefix <PFX>`.
 
 **Upgrading a test machine from v6.1.0-r4:** its `.env` has `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` set to the upstream
-Docker Hub images, which silently override the hardened defaults. Delete or comment out both lines.
+Docker Hub images, which silently override the hardened defaults. Delete or comment out both lines. Also set `IMAGE_TAG` to the release whose tarballs you loaded (an old `IMAGE_TAG=6.1.0-r4` points at `repo-scan-defectdojo:6.1.0-r4`, which never existed, and compose would try to build it).
 
 Upgrading an existing **Superset 4.1.x** instance: back up the metadata DB, then point
 `.env` at it and start `superset-init` (runs the migrations). A 4.1.1 DB with these RLS

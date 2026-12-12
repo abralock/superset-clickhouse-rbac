@@ -45,7 +45,7 @@ RUN set -eux; export DEBIAN_FRONTEND=noninteractive; \
 # vulnerable Django 5.1.2, urllib3 1.26.18, cryptography 43.0.3 ...). Nothing
 # uses it at runtime; it is removed so the old vulnerable code is not shipped.
 RUN set -eux; \
-    pip install --no-cache-dir --only-binary=:all: --disable-pip-version-check \
+    pip install --no-cache-dir --no-deps --only-binary=:all: --disable-pip-version-check \
         -r /tmp/requirements-security.txt; \
     rm -rf /root/.cache /tmp/wheels /tmp/requirements-security.txt
 

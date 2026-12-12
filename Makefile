@@ -10,7 +10,7 @@ DD_IMAGES := repo-scan-defectdojo repo-scan-defectdojo-nginx
 TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
             -v $(CURDIR):/src:ro aquasec/trivy:0.77.0
 
-.PHONY: up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-defectdojo scan-repo logs save save-defectdojo sync sync-full \
+.PHONY: defectdojo-check-worker up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-defectdojo scan-repo logs save save-defectdojo sync sync-full \
         defectdojo-up defectdojo-seed defectdojo-down airflow-demo dag-check
 
 # Test-only DefectDojo 2.40.3 (hardened images: DD_IMAGES, own scan/save targets).
@@ -53,7 +53,12 @@ rbac-prod:            ## Apply superset/rbac.yaml without demo users
 verify:               ## Check RLS end to end for every demo user
 	$(COMPOSE) exec -T superset python /app/rbac/verify_rls.py
 
-scan: scan-images scan-defectdojo scan-repo  ## Vulnerability gate: 0 fixable HIGH/CRITICAL, no secrets/misconfig
+scan: scan-images scan-repo  ## Vulnerability gate: 0 fixable HIGH/CRITICAL, no secrets/misconfig (+ DefectDojo images if loaded)
+	@if for i in $(DD_IMAGES); do docker image inspect $(REGISTRY)/$$i:$(TAG) >/dev/null 2>&1 || exit 1; done; then \
+	  $(MAKE) --no-print-directory scan-defectdojo; \
+	else \
+	  echo "skipped: test-only DefectDojo images not loaded (scan them with make scan-defectdojo)"; \
+	fi
 
 scan-images:          ## Trivy: fail on fixable HIGH/CRITICAL in any image
 	@set -e; for i in $(IMAGES); do \
@@ -111,6 +116,9 @@ defectdojo-up: .env   ## Test only: start DefectDojo 2.40.3 and wait for its API
 	done; \
 	echo "DefectDojo not ready within 900 s; dd-initializer logs:"; \
 	$(DDCOMPOSE) logs --no-color --tail 200 dd-initializer; exit 1
+
+defectdojo-check-worker:  ## Test only: fail unless the DefectDojo Celery worker answers a ping (runs on the upgraded libraries)
+	$(DDCOMPOSE) exec -T dd-celeryworker celery --app=dojo inspect ping --timeout 20
 
 defectdojo-seed:      ## Test only: idempotent mock data + users in DefectDojo
 	$(DDCOMPOSE) run --rm dd-seed

@@ -295,7 +295,7 @@ created with):
 v6.1.0-r4's `.env.example` sets them to the upstream Docker Hub images (`defectdojo/defectdojo-django:2.40.3`, ...).
 Compose uses them instead of the hardened defaults, **without any warning**, so the test DefectDojo would silently
 run the unhardened images. Delete or comment out both lines (current `.env.example` has them empty), unless you
-deliberately use internal-registry copies. Check with `docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo config | grep image:`.
+deliberately use internal-registry copies. Also set `IMAGE_TAG` to the release whose tarballs you loaded: an old `IMAGE_TAG=6.1.0-r4` points at `repo-scan-defectdojo:6.1.0-r4`, which never existed, and compose would try to build it. Check with `docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo config | grep image:`.
 
 ### Upgrade from v6.1.0-r1 / v6.1.0-r2 (their ClickHouse volume cannot be reused)
 
@@ -424,12 +424,12 @@ and a single server (a cluster needs `ON CLUSTER`/Replicated DDL and a redesigne
 **Run the demo locally (test only).**
 
 ```bash
-make up migrate defectdojo-up defectdojo-seed sync-full rbac verify
+make up migrate defectdojo-up defectdojo-check-worker defectdojo-seed sync-full rbac verify
 make sync        # incremental sync, after changing something in DefectDojo
 make airflow-demo   # optional: the real DAGs in Airflow 2.10 (UI port AIRFLOW_PORT, default 8082)
 ```
 
-`make defectdojo-up` starts the services (a second time if the first start fails: Docker can race while several
+`make defectdojo-check-worker` pings the Celery worker (`celery --app=dojo inspect ping`) and fails if none answers: the import API creates findings in the request, so only this proves the worker runs on the upgraded libraries. `make defectdojo-up` starts the services (a second time if the first start fails: Docker can race while several
 containers populate the new shared media volume, `failed to mkdir ... file exists`), then waits for the `dd-initializer` container to exit 0, then for the API (up to 900 s; the
 first start takes several minutes). The DefectDojo images are **amd64-only**: slow under emulation on Apple
 Silicon. `make airflow-demo` waits for `/health` (up to 300 s). `defectdojo-seed` creates 13 Product Types
@@ -643,8 +643,10 @@ memory (several GiB) for installs with millions of findings. Superset's result c
 
 ### How to scan (offline)
 
-`make scan` runs Trivy (via its container) against all six images (`scan-images`: the four production images; `scan-defectdojo`: the two DefectDojo images), plus a
-repository scan for secrets and misconfigurations. Offline, Trivy needs a
+`make scan` runs Trivy (via its container) against the four production images (`scan-images`), then a
+repository scan (`scan-repo`), then the two test-only DefectDojo images (`scan-defectdojo`) **only if both are present locally**; otherwise it prints
+`skipped: test-only DefectDojo images not loaded (scan them with make scan-defectdojo)` and continues (a production host that loaded only
+`airgap-images-amd64.tar.gz` has no DefectDojo images). `make scan-defectdojo` called explicitly fails when an image is missing. The repository scan for secrets and misconfigurations. Offline, Trivy needs a
 vulnerability DB mirrored into the network (`--skip-db-update` with a pre-loaded
 cache, or an internal OCI mirror of `ghcr.io/aquasecurity/trivy-db`).
 
@@ -701,16 +703,15 @@ fails the job; ids that now pass are only reported). It runs on pull requests th
    newer tagulous, which makes it unnecessary). `make scan` must give 0 fixable HIGH/CRITICAL.
 3. Rerun the three test sets:
    1. DefectDojo's unit tests: the `defectdojo-unittests` workflow (opens on the PR; must add no failing id).
-   2. The demo and integration tests: `make defectdojo-up defectdojo-seed sync-full rbac verify test-integration`
+   2. The demo and integration tests: `make defectdojo-up defectdojo-check-worker defectdojo-seed sync-full rbac verify test-integration`
       (`test-integration` is `pytest tests/integration`; it includes `test_defectdojo_smoke.py`).
    3. **Manual** restart check on an existing data volume (no test does this): with DefectDojo running and seeded,
       `docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo stop`
       (or `make defectdojo-down`), then `make defectdojo-up` on the same volumes. `dd-initializer` must exit 0 and
       its log must end with `No migrations to apply.` (the new image must not migrate anything).
 4. Record a new baseline. In `.github/workflows/defectdojo-unittests.yml` replace `2.40.3` in every place
-   (`grep -n 2.40.3` shows all 7): header comment line 5 (baseline file name) and line 11 (`out/...` file name),
-   `UPSTREAM_IMAGE` (line 38), `BASELINE` (line 40), the `hashFiles(...)` condition of the upstream step (line 48) and
-   of the compare step (line 57), and the output path in the upstream step's `run:` (line 49). Run the workflow by
+   (`grep -n 2.40.3 .github/workflows/defectdojo-unittests.yml` shows every place): the header comment (baseline file name and `out/...` file name),
+   `UPSTREAM_IMAGE`, `BASELINE`, the `hashFiles(...)` condition of the upstream step and of the compare step, and the output path in the upstream step's `run:`. Run the workflow by
    hand with `record_baseline` = true, download the `defectdojo-unittests`
    artifact, commit `out/defectdojo-unittest-baseline-<new version>.txt` as
    `tests/fixtures/defectdojo-unittest-baseline-<new version>.txt` and delete the old file. Also update
@@ -751,7 +752,7 @@ fails the job; ids that now pass are only reported). It runs on pull requests th
 | DefectDojo shows 403 "you don't have permission" after clicking a link | the manager's DefectDojo account has no role on that Product Type (Writer is needed to mark false positive). DefectDojo permissions are separate from Superset's: align them |
 | "Findings to review" shows `Unknown expression identifier` | Superset 6.1 raw-mode tables do not expand calculated columns on ClickHouse (it rewrites `` `col` `` to `"col"`); the chart is built in **aggregate** mode by `setup_rbac.py`. Rerun `make rbac` |
 | DefectDojo image build fails with `requirements-security.txt was reviewed for X, image is Y` | `DEFECTDOJO_VERSION` (or the base image) changed without reviewing the pins. Follow "Bumping the DefectDojo version" in §8, then set the `# reviewed-for:` line. Do not just edit the line |
-| CI job `defectdojo-images` (or the release) fails with a fixable HIGH/CRITICAL in `repo-scan-defectdojo` / `-nginx` | a CVE published after the last build. Run `make build scan-defectdojo` to see it, raise the pin in `docker/defectdojo/requirements-security.txt` (nginx/Debian packages are fixed by rebuilding), rerun the three test sets (§8 "Bumping the DefectDojo version", step 3). The release matrix is fail-fast: until fixed, **no image of the release is published**, not only the DefectDojo ones. Only the `defectdojo-images` job fails in CI; the main job does not scan these images |
+| CI job `defectdojo-images` (or the release) fails with a fixable HIGH/CRITICAL in `repo-scan-defectdojo` / `-nginx` | a CVE published after the last build. Run `make build scan-defectdojo` to see it, raise the pin in `docker/defectdojo/requirements-security.txt` (nginx/Debian packages are fixed by rebuilding; a local rebuild needs `docker build --pull --no-cache`, otherwise the cached apt/apk upgrade layers keep the old packages), rerun the three test sets (§8 "Bumping the DefectDojo version", step 3). The release matrix is fail-fast: until fixed, the release fails and no bundle is attached; images whose matrix jobs already finished may already be pushed (including `:latest`), not only DefectDojo ones. Only the `defectdojo-images` job fails in CI; the main job does not scan these images |
 | Test DefectDojo runs unhardened images (Docker Hub names in `docker compose ... config`) | `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` set in an old `.env` (copied from v6.1.0-r4). Delete or comment them (§5 upgrade note) |
 | ClickHouse init did not run | init scripts run only on an **empty** data volume; `make reset` (destroys data) or apply the SQL manually |
 | `ACCESS_DENIED` writing from Superset | expected: `superset_ro` is read-only |

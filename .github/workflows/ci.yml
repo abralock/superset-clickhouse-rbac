@@ -7,7 +7,7 @@ name: ci
 # prove RLS works for every demo user, and run one real Airflow task.
 # The DefectDojo images are scanned in their own job (defectdojo-images), so a
 # CVE published later in DefectDojo's base fails only that job, not this one.
-# They are released (release.yml) but not part of the air-gap tarball.
+# They are released (release.yml) but not part of airgap-images-amd64.tar.gz (they ship in airgap-defectdojo-amd64.tar.gz).
 # Airflow stays test-only: never built, scanned, saved or released.
 on:
   push:
@@ -37,7 +37,7 @@ jobs:
       - name: Start stack
         run: docker compose up -d --wait --wait-timeout 600
       - name: DefectDojo sync, RBAC / RLS and integration tests
-        run: make migrate defectdojo-up defectdojo-seed sync-full rbac verify test-integration
+        run: make migrate defectdojo-up defectdojo-check-worker defectdojo-seed sync-full rbac verify test-integration
       - name: Airflow task run (incremental sync DAG)
         run: |
           make airflow-demo

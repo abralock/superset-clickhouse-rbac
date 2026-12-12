@@ -17,6 +17,8 @@ on:
       - docker/defectdojo/**
       - docker/defectdojo-nginx/**
       - tests/defectdojo/**
+      - tests/fixtures/defectdojo-unittest-baseline-*.txt
+      - tests/unit/test_compare_unittests.py
       - .github/workflows/defectdojo-unittests.yml
   workflow_dispatch:
     inputs:
