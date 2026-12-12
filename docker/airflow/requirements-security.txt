@@ -1,0 +1,19 @@
+# Python packages upgraded on top of apache/airflow:slim-3.4.1-python3.13 (see Dockerfile).
+#
+# Each line is the lowest version that fixes every fixable HIGH/CRITICAL CVE Trivy
+# (aquasec/trivy:0.77.0, --ignore-unfixed) reports for that package in the stock
+# image. Exact pins only; the build installs them with --no-deps, then runs pip check.
+#
+# The pins were chosen for ONE Airflow release. The build fails unless the line
+# below equals the image's AIRFLOW_VERSION and airflow.__version__: after a version
+# bump, rescan the new upstream image, review every pin, then update this line.
+#
+# reviewed-for: 3.4.1
+
+# --- security upgrades ------------------------------------------------------
+# None needed for 3.4.1. The one fixable finding of the stock image (setuptools
+# 70.3.0, CVE-2025-47273, fixed in 78.1.1) is NOT an installed package: it is the
+# copy of pkg_resources that pip 26.3 / 26.3.1 vendors, listed in pip's own
+# pip/_vendor/bom.cdx.json. A setuptools pin cannot fix it (setuptools is not
+# installed in the stock image and pinning it would add a package); the Dockerfile
+# removes the vendored copy instead.
