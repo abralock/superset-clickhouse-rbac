@@ -29,7 +29,9 @@ HIGH/CRITICAL** findings in every image, checked on every build.
  Dashboard link ──► <DefectDojo>/finding/<id>  (manager marks false positive; next sync updates the dashboard)
 ```
 
-## Images (ghcr.io, amd64 + arm64)
+## Images (ghcr.io)
+
+The four production images are amd64 + arm64. The two DefectDojo images exist for the **test** DefectDojo only and are amd64 only.
 
 | Image | Based on | Runs as |
 |---|---|---|
@@ -37,6 +39,8 @@ HIGH/CRITICAL** findings in every image, checked on every build.
 | `ghcr.io/abralock/repo-scan-clickhouse` | ClickHouse 25.8 LTS, patched | `clickhouse` |
 | `ghcr.io/abralock/repo-scan-postgres` | Postgres 17 alpine, patched | `postgres` |
 | `ghcr.io/abralock/repo-scan-valkey` | Valkey 8 alpine (BSD-licensed Redis replacement), patched | `valkey` |
+| `ghcr.io/abralock/repo-scan-defectdojo` | **test only, amd64:** DefectDojo 2.40.3 (uwsgi, celery, initializer), OS + Python security upgrades | uid 1001 |
+| `ghcr.io/abralock/repo-scan-defectdojo-nginx` | **test only, amd64:** DefectDojo 2.40.3 nginx, patched | uid 1001 |
 
 ## Quick start (local)
 
@@ -122,21 +126,25 @@ division role gets `1=0`, which shows nothing. Everything is declared in
 
 ## Air-gapped deployment
 
-1. Download the release assets: `airgap-images-amd64.tar.gz`, `deploy-bundle.tar.gz`, `SHA256SUMS`.
+1. Download the release assets: `airgap-images-amd64.tar.gz`, `deploy-bundle.tar.gz`, `SHA256SUMS` (and `airgap-defectdojo-amd64.tar.gz` for a test machine, step below).
 2. `sha256sum -c SHA256SUMS && gunzip -c airgap-images-amd64.tar.gz | docker load`
 3. `tar xzf deploy-bundle.tar.gz && cp .env.example .env`, then set every secret.
 4. Replace `clickhouse/initdb/02_seed.sql` (demo `product_suites` mapping) with your real mapping, then run
    `docker compose up -d --wait`.
 5. `make rbac-prod` (same as `make rbac`, without demo users).
 6. Import `airflow/dags/` into your Airflow 2.10, create the connections `defectdojo_api` and
-   `clickhouse_scans`, run the full DAG once (AGENTS.md §5). The DefectDojo and Airflow **images are not in the
-   bundle** (the corporate network already runs both).
+   `clickhouse_scans`, run the full DAG once (AGENTS.md §5). Production needs no DefectDojo or Airflow images (the
+   corporate network already runs both); `airgap-images-amd64.tar.gz` holds only the four production images.
 
-**Testing inside the air gap first:** on a test machine, set `DD_DJANGO_IMAGE`, `DD_NGINX_IMAGE` and
-`AIRFLOW_IMAGE` in `.env` to the internal registry's copies of the corporate DefectDojo 2.40 and Airflow 2.10
-images, then run the same `make up defectdojo-up defectdojo-seed sync-full rbac verify` as locally (AGENTS.md §5,
-"Inside the air gap"). Or point `.env` at a test instance of the corporate DefectDojo and load mock data with
-`defectdojo/seed.py --prefix <PFX>`.
+**Testing inside the air gap first:** on a test machine also load the third tarball,
+`gunzip -c airgap-defectdojo-amd64.tar.gz | docker load` (the two hardened DefectDojo images, amd64). Only the Airflow
+image comes from the internal registry: set `AIRFLOW_IMAGE` in `.env`. Then run the same
+`make up defectdojo-up defectdojo-seed sync-full rbac verify` as locally (AGENTS.md §5, "Inside the air gap").
+Alternatively set `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` to the internal registry's DefectDojo images, or point `.env`
+at a test instance of the corporate DefectDojo and load mock data with `defectdojo/seed.py --prefix <PFX>`.
+
+**Upgrading a test machine from v6.1.0-r4:** its `.env` has `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` set to the upstream
+Docker Hub images, which silently override the hardened defaults. Delete or comment out both lines.
 
 Upgrading an existing **Superset 4.1.x** instance: back up the metadata DB, then point
 `.env` at it and start `superset-init` (runs the migrations). A 4.1.1 DB with these RLS
@@ -154,12 +162,14 @@ source code). The full list of hardening changes and their reasons is in AGENTS.
 AGENTS.md             full guide for AI assistants and operators
 docker/superset/      hardened Superset image, config, security requirements
 docker/clickhouse|postgres|valkey/   patched supporting images (non-root)
+docker/defectdojo*/   hardened DefectDojo images for the test DefectDojo (amd64)
+tests/defectdojo/     DefectDojo unit-test runner and baseline comparison
 clickhouse/initdb/    product_suites, read-only user, demo suite mapping
 clickhouse/migrations/ idempotent DefectDojo layout (table, view, sync user)
 airflow/dags/         sync DAGs + dd_sync package (also the CLI behind make sync)
 defectdojo/seed.py    mock data for a (test) DefectDojo
-docker-compose.defectdojo.yml, docker-compose.airflow.yml   test only (their images are not shipped; inside
-                      the air gap they run on the internal registry's images)
+docker-compose.defectdojo.yml, docker-compose.airflow.yml   test only (DefectDojo runs the hardened images, shipped
+                      as airgap-defectdojo-amd64.tar.gz; the Airflow image is not shipped)
 superset/             rbac.yaml, setup_rbac.py, verify_rls.py
-.github/workflows/    ci.yml (scan gate + e2e RLS test), release.yml (ghcr.io + air-gap bundle)
+.github/workflows/    ci.yml (scan gate + e2e RLS test), defectdojo-unittests.yml, release.yml (ghcr.io + air-gap bundle)
 ```
