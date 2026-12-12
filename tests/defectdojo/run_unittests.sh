@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Run DefectDojo's own unit tests (/app/unittests) inside a DefectDojo image.
+#
+#   tests/defectdojo/run_unittests.sh IMAGE OUTFILE [TEST_LABEL ...]
+#
+# Starts a throwaway Docker network + Postgres (this repo's repo-scan-postgres
+# image, or $PG_IMAGE), runs IMAGE like upstream's /app/unit-tests.sh but
+# without `makemigrations` (`migrate`, then `manage.py test unittests -v 2`),
+# with the same environment for every image, and writes to OUTFILE the sorted,
+# unique ids of the failing/erroring tests, one per line, normalised from
+# Django's `test_name (module.Class.test_name)` to `module.Class.test_name`.
+# The full suite output goes to OUTFILE.log. Prints the suite's summary line
+# (`Ran N tests in ...`) and the wall time.
+#
+# Exit 0 even if tests fail; exit != 0 only if the suite could not run (no
+# database, migrate failed, no `Ran N tests` summary, 0 tests ran).
+# TEST_LABEL (default `unittests`) narrows the run, e.g. for debugging the
+# runner: `unittests.test_utils`.
+#
+# The image runs as its own user (uid 1001 for upstream and hardened). Celery
+# tasks run in-process: the unit tests never need a broker (upstream CI unsets
+# DD_CELERY_BROKER_URL as well). PYTHONWARNINGS=error from upstream CI is not
+# set: a deprecation warning of an upgraded library is not a functional failure.
+set -euo pipefail
+
+if [ "$#" -lt 2 ]; then
+    echo "usage: $0 IMAGE OUTFILE [TEST_LABEL ...]" >&2
+    exit 2
+fi
+image=$1
+outfile=$2
+shift 2
+labels="${*:-unittests}"
+log="$outfile.log"
+pg_image="${PG_IMAGE:-${IMAGE_REGISTRY:-ghcr.io/abralock}/repo-scan-postgres:${IMAGE_TAG:-latest}}"
+
+name="ddut-$$-$RANDOM"
+net="$name-net"
+db="$name-db"
+app="$name-app"
+
+cleanup() {
+    docker rm -f "$app" "$db" >/dev/null 2>&1 || true
+    docker network rm "$net" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+start=$(date +%s)
+echo "== DefectDojo unit tests: image $image, postgres $pg_image, labels: $labels"
+
+docker network create "$net" >/dev/null
+docker run -d --name "$db" --network "$net" \
+    -e POSTGRES_DB=defectdojo -e POSTGRES_USER=defectdojo -e POSTGRES_PASSWORD=defectdojo \
+    "$pg_image" >/dev/null
+
+# The test runner creates and drops its own database test_defectdojo; the
+# POSTGRES_USER of the image is a superuser, so it may. /wait-for-it.sh runs
+# without `-- CMD`: it would exec only the first word of CMD.
+set +e
+docker run --name "$app" --network "$net" \
+    --entrypoint bash \
+    -e DD_DATABASE_URL="postgresql://defectdojo:defectdojo@$db:5432/defectdojo" \
+    -e DD_SECRET_KEY=unit-tests-only-not-a-secret \
+    -e DD_CREDENTIAL_AES_256_KEY=unit-tests-only-aes-key-00000000 \
+    "$image" -c "/wait-for-it.sh $db:5432 -t 120 --strict \
+        && cd /app && python manage.py migrate --no-input \
+        && python manage.py test $labels -v 2 --no-input" \
+    >"$log" 2>&1
+rc=$?
+set -e
+end=$(date +%s)
+
+# Failure headers of unittest's final report, e.g.
+#   FAIL: test_x (unittests.test_a.TestA.test_x)
+#   ERROR: test_y (unittests.test_b.TestB.test_y) (param='v')   <- subTest
+#   ERROR: setUpClass (unittests.test_c.TestC)
+#   ERROR: unittests.tools.test_d (unittest.loader._FailedTest.unittests.tools.test_d)
+# The id is the first parenthesised group.
+sed -n -E 's/^(FAIL|ERROR): [^ ]+ \(([^)]+)\).*$/\2/p' "$log" | LC_ALL=C sort -u >"$outfile"
+
+summary=$(grep -E '^Ran [0-9]+ tests? in ' "$log" | tail -n 1 || true)
+result=$(grep -E '^(OK|FAILED)( \(.*\))?$' "$log" | tail -n 1 || true)
+echo "== container exit code $rc"
+echo "== ${summary:-no 'Ran N tests' summary} ${result}"
+echo "== failing/erroring test ids: $(wc -l <"$outfile" | tr -d ' ') -> $outfile (log: $log)"
+echo "== wall time: $((end - start)) s"
+
+ran=$(printf '%s\n' "$summary" | sed -n -E 's/^Ran ([0-9]+) .*/\1/p')
+if [ -z "$ran" ] || [ "$ran" -eq 0 ]; then
+    echo "ERROR: the test suite did not run; last lines of $log:" >&2
+    tail -n 40 "$log" >&2
+    exit 1
+fi
+exit 0

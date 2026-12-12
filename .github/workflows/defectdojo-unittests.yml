@@ -1,0 +1,65 @@
+name: defectdojo-unittests
+
+# DefectDojo's own unit tests (/app/unittests, ~ the upstream CI suite) on the
+# hardened DefectDojo image, compared with the failures of the upstream image
+# recorded in tests/fixtures/defectdojo-unittest-baseline-2.40.3.txt. A test
+# that fails on the hardened image but not upstream fails the job: an upgraded
+# library broke DefectDojo. Tests that now pass are only reported.
+#
+# Record (or refresh) the baseline: run this workflow by hand with
+# record_baseline = true, download the artifact and commit
+# out/defectdojo-unittest-baseline-2.40.3.txt to tests/fixtures/.
+# Without a committed baseline (first run) the upstream run happens on every
+# run as well and the comparison is skipped.
+on:
+  pull_request:
+    paths:
+      - docker/defectdojo/**
+      - docker/defectdojo-nginx/**
+      - tests/defectdojo/**
+      - .github/workflows/defectdojo-unittests.yml
+  workflow_dispatch:
+    inputs:
+      record_baseline:
+        description: Run the suite on the upstream image only and upload the baseline file (no comparison)
+        type: boolean
+        default: false
+  schedule:
+    - cron: '0 3 * * 1'   # weekly: rebuilt image picks up new Debian/PyPI patches
+
+permissions:
+  contents: read
+
+jobs:
+  unittests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      UPSTREAM_IMAGE: defectdojo/defectdojo-django:2.40.3
+      HARDENED_IMAGE: repo-scan-defectdojo:ci
+      BASELINE: tests/fixtures/defectdojo-unittest-baseline-2.40.3.txt
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Prepare env
+        run: cp .env.example .env && mkdir -p out
+      - name: Build Postgres image
+        run: docker compose build postgres
+      - name: Unit tests on the upstream image (baseline)
+        if: inputs.record_baseline || hashFiles('tests/fixtures/defectdojo-unittest-baseline-2.40.3.txt') == ''
+        run: tests/defectdojo/run_unittests.sh "$UPSTREAM_IMAGE" out/defectdojo-unittest-baseline-2.40.3.txt
+      - name: Build hardened DefectDojo image
+        if: ${{ !inputs.record_baseline }}
+        run: docker build --platform linux/amd64 -t "$HARDENED_IMAGE" docker/defectdojo
+      - name: Unit tests on the hardened image
+        if: ${{ !inputs.record_baseline }}
+        run: tests/defectdojo/run_unittests.sh "$HARDENED_IMAGE" out/result.txt
+      - name: Compare with the upstream baseline
+        if: ${{ !inputs.record_baseline && hashFiles('tests/fixtures/defectdojo-unittest-baseline-2.40.3.txt') != '' }}
+        run: python3 tests/defectdojo/compare_unittests.py "$BASELINE" out/result.txt
+      - name: Upload results and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: defectdojo-unittests
+          path: out/
+          if-no-files-found: ignore
