@@ -646,7 +646,7 @@ memory (several GiB) for installs with millions of findings. Superset's result c
 `make scan` runs Trivy (via its container) against the four production images (`scan-images`), then a
 repository scan (`scan-repo`), then the two test-only DefectDojo images (`scan-defectdojo`) **only if both are present locally**; otherwise it prints
 `skipped: test-only DefectDojo images not loaded (scan them with make scan-defectdojo)` and continues (a production host that loaded only
-`airgap-images-amd64.tar.gz` has no DefectDojo images). `make scan-defectdojo` called explicitly fails when an image is missing. The repository scan for secrets and misconfigurations. Offline, Trivy needs a
+`airgap-images-amd64.tar.gz` has no DefectDojo images). `make scan-defectdojo` called explicitly fails when an image is missing. `scan-repo` checks the repository for secrets and misconfigurations. Offline, Trivy needs a
 vulnerability DB mirrored into the network (`--skip-db-update` with a pre-loaded
 cache, or an internal OCI mirror of `ghcr.io/aquasecurity/trivy-db`).
 

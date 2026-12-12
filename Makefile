@@ -54,7 +54,7 @@ verify:               ## Check RLS end to end for every demo user
 	$(COMPOSE) exec -T superset python /app/rbac/verify_rls.py
 
 scan: scan-images scan-repo  ## Vulnerability gate: 0 fixable HIGH/CRITICAL, no secrets/misconfig (+ DefectDojo images if loaded)
-	@if for i in $(DD_IMAGES); do docker image inspect $(REGISTRY)/$$i:$(TAG) >/dev/null 2>&1 || exit 1; done; then \
+	@if docker image inspect $(foreach i,$(DD_IMAGES),$(REGISTRY)/$(i):$(TAG)) >/dev/null 2>&1; then \
 	  $(MAKE) --no-print-directory scan-defectdojo; \
 	else \
 	  echo "skipped: test-only DefectDojo images not loaded (scan them with make scan-defectdojo)"; \
