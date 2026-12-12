@@ -20,7 +20,7 @@ DefectDojo. Built on:
 | Component | Version | Role |
 |---|---|---|
 | Apache Superset | **6.1.0** | Dashboards, login, role-based access, Row Level Security (RLS) |
-| DefectDojo | 2.40 (already running in the corporate network; dev/CI copy 2.40.3) | Source of truth for findings and their status |
+| DefectDojo | 2.40 (already running in the corporate network; test copy 2.40.3) | Source of truth for findings and their status |
 | Airflow | 2.10 (already running in the corporate network) | Runs the sync DAGs `defectdojo_sync_incremental` / `defectdojo_sync_full` |
 | ClickHouse | 25.8 LTS | Stores the findings: table `security.defectdojo_findings`, view `security.repo_scan_results` (the Superset dataset) |
 | PostgreSQL | 17 (alpine) | Superset's own metadata DB (users, roles, dashboards, RLS rules) |
@@ -78,14 +78,16 @@ Containers (see `docker-compose.yml`):
 | `valkey` | `ghcr.io/abralock/repo-scan-valkey` | Cache |
 | `dd-sync` | same image as `superset` | One-shot runner of the sync (`make sync` / `make sync-full`), profile `sync`. Runs the same `dd_sync` Python package the DAGs call |
 
-Development/CI only. The DefectDojo and Airflow **images** are never shipped and not scanned (they are not in
-the air-gap image tarball; the corporate network already runs both). The two **compose files** are included in
-the deploy bundle and in `/app/docs/` for reference and testing:
+Test only (local, CI, and a test machine inside the air gap). The DefectDojo and Airflow **images** are never
+shipped and not scanned: they are not in the air-gap image tarball, because the upstream images have hundreds of
+fixable HIGH/CRITICAL findings and the corporate network already runs both. Inside the air gap, set the image names
+in `.env` to the copies in the **internal registry** (§5 "Inside the air gap"). The two **compose files** are
+included in the deploy bundle and in `/app/docs/`:
 
 | Compose file | Make target | What |
 |---|---|---|
-| `docker-compose.defectdojo.yml` | `make defectdojo-up`, `defectdojo-seed`, `defectdojo-down` | Official DefectDojo 2.40.3 (nginx, uwsgi, celery, initializer, own Postgres/Redis), UI on `${DD_PORT:-8080}` |
-| `docker-compose.airflow.yml` | `make airflow-demo` | `apache/airflow:2.10.5` standalone with `airflow/dags` mounted and both connections preset, UI on `${AIRFLOW_PORT:-8082}` (user `admin`, password `AIRFLOW_ADMIN_PASSWORD`) |
+| `docker-compose.defectdojo.yml` | `make defectdojo-up`, `defectdojo-seed`, `defectdojo-down` | DefectDojo 2.40.3 (`DD_DJANGO_IMAGE`: uwsgi, celery, initializer; `DD_NGINX_IMAGE`: nginx). Its database and Celery broker run on this project's hardened `repo-scan-postgres` / `repo-scan-valkey` images. UI on `${DD_PORT:-8080}` |
+| `docker-compose.airflow.yml` | `make airflow-demo` | `AIRFLOW_IMAGE` (default `apache/airflow:2.10.5`) standalone with `airflow/dags` mounted and both connections preset, UI on `${AIRFLOW_PORT:-8082}` (user `admin`, password `AIRFLOW_ADMIN_PASSWORD`) |
 
 In production you may already have Postgres / ClickHouse / a cache: point the
 `.env` variables at them and run only `superset-init` + `superset`.
@@ -116,8 +118,8 @@ airflow/dags/defectdojo_clickhouse_sync.py   the two DAGs (thin wrappers)
 airflow/dags/dd_sync/             sync logic, plain Python 3.8+ with only `requests`; no Airflow imports
                                   (also the CLI: `python -m dd_sync incremental|full`)
 defectdojo/seed.py                mock data + users in a DefectDojo (`--prefix`, `--print-mapping`)
-docker-compose.defectdojo.yml     dev/CI only: DefectDojo 2.40.3
-docker-compose.airflow.yml        dev/CI only: Airflow 2.10 with the DAGs
+docker-compose.defectdojo.yml     test only: DefectDojo 2.40.3
+docker-compose.airflow.yml        test only: Airflow 2.10 with the DAGs
 tests/unit, tests/integration     unit tests (no stack) and end-to-end tests (stack + DefectDojo)
 tests/perf/view_bench.sh          benchmark of the view at 1M/5M findings (not run in CI)
 superset/rbac.yaml                *** the access model: divisions, roles, users ***
@@ -248,8 +250,9 @@ use the `docker compose exec ...` command shown in the `Makefile`.
 9. Create real users (§ onboarding) or configure LDAP (§ LDAP), then test with one user per division.
 
 The DefectDojo and Airflow **images** are not shipped (the corporate network already runs both). The deploy
-bundle contains `airflow/dags/` (with its `.airflowignore`), `defectdojo/seed.py` and the two dev compose files
-(`docker-compose.defectdojo.yml`, `docker-compose.airflow.yml`), included for reference and testing only.
+bundle contains `airflow/dags/` (with its `.airflowignore`), `defectdojo/seed.py` and the two test compose files
+(`docker-compose.defectdojo.yml`, `docker-compose.airflow.yml`); on a test machine they run with the internal
+registry's DefectDojo and Airflow images (§ DefectDojo sync, "Inside the air gap").
 
 ### Upgrade an existing Superset 4.1.x production instance
 
@@ -269,7 +272,7 @@ created with):
 |---|---|---|
 | `CLICKHOUSE_SYNC_USER`, `CLICKHOUSE_SYNC_PASSWORD` | `make migrate` (creates the user), `make sync` | `make migrate` creates the table and view, then stops with a ClickHouse `Syntax error` at `CREATE USER` (empty user name); the sync cannot log in |
 | `DD_API_URL`, `DD_PUBLIC_URL`, `DD_API_TOKEN` (or `DD_SYNC_USER` + `DD_SYNC_PASSWORD`), `DD_VERIFY` | `make sync` / `make sync-full` (the CLI); Airflow uses its connections instead | the sync exits 1 (`KeyError: 'DD_API_URL'` or `set DD_API_TOKEN, or both DD_SYNC_USER and DD_SYNC_PASSWORD`); an empty `DD_PUBLIC_URL` makes every dashboard link use `DD_API_URL` |
-| `DD_PORT`, `DD_DB_PASSWORD`, `DD_SECRET_KEY`, `DD_CREDENTIAL_AES_256_KEY`, `DD_ADMIN_*`, `DD_DEMO_USER_PASSWORD`, `AIRFLOW_*` | dev/CI DefectDojo and Airflow only | nothing in production |
+| `DD_DJANGO_IMAGE`, `DD_NGINX_IMAGE`, `DD_PORT`, `DD_DB_PASSWORD`, `DD_SECRET_KEY`, `DD_CREDENTIAL_AES_256_KEY`, `DD_ADMIN_*`, `DD_DEMO_USER_PASSWORD`, `AIRFLOW_*` | test DefectDojo and Airflow only | nothing in production |
 
 ### Upgrade from v6.1.0-r1 / v6.1.0-r2 (their ClickHouse volume cannot be reused)
 
@@ -395,7 +398,7 @@ creates `defectdojo_findings`, the view and user `dd_sync`, and renames an old `
 table to DefectDojo **before** migrating, or its inserts fail. Needs ClickHouse 23.2+ (`ReplacingMergeTree(ver, is_deleted)`)
 and a single server (a cluster needs `ON CLUSTER`/Replicated DDL and a redesigned view).
 
-**Run the demo locally (dev only).**
+**Run the demo locally (test only).**
 
 ```bash
 make up migrate defectdojo-up defectdojo-seed sync-full rbac verify
@@ -403,7 +406,8 @@ make sync        # incremental sync, after changing something in DefectDojo
 make airflow-demo   # optional: the real DAGs in Airflow 2.10 (UI port AIRFLOW_PORT, default 8082)
 ```
 
-`make defectdojo-up` first waits for the `dd-initializer` container to exit 0, then for the API (up to 900 s; the
+`make defectdojo-up` starts the services (a second time if the first start fails: Docker can race while several
+containers populate the new shared media volume, `failed to mkdir ... file exists`), then waits for the `dd-initializer` container to exit 0, then for the API (up to 900 s; the
 first start takes several minutes). The DefectDojo images are **amd64-only**: slow under emulation on Apple
 Silicon. `make airflow-demo` waits for `/health` (up to 300 s). `defectdojo-seed` creates 13 Product Types
 (`legacy-tools` deliberately unmapped), ~2,000 findings and the users `dd_sync` (global Reader), `payments_manager`
@@ -413,14 +417,44 @@ because the links on the dashboard use `DD_PUBLIC_URL`; `DD_API_URL` stays `http
 in-network address). After `make reset`, if `make airflow-demo` complains about a missing network, `docker rm` the
 stopped airflow container.
 
-**Inside the air gap (no demo DefectDojo).** Point `.env` (`DD_API_URL`, `DD_PUBLIC_URL`, token) at a **test
-instance** of the corporate DefectDojo, then:
+**Inside the air gap, option A: the whole test setup on one test machine (recommended).** The corporate network
+already runs DefectDojo 2.40 and Airflow 2.10, so their images are in the internal registry and have passed the
+corporate scanner. Point the test compose files at them in `.env`, and run exactly the local demo:
 
 ```bash
-export DD_API_URL=https://dojo-test.corp.example DD_ADMIN_USER=... DD_ADMIN_PASSWORD=... \
-       DD_SYNC_PASSWORD=... DD_DEMO_USER_PASSWORD=...
-python defectdojo/seed.py --prefix TEST-          # Product Types TEST-gateway, TEST-billing, ...
-python defectdojo/seed.py --prefix TEST- --print-mapping   # prints the product_suites INSERT; run it in ClickHouse
+# .env (registry paths are examples; use the internal ones)
+DD_DJANGO_IMAGE=registry.corp.example/defectdojo/defectdojo-django:2.40.3
+DD_NGINX_IMAGE=registry.corp.example/defectdojo/defectdojo-nginx:2.40.3
+AIRFLOW_IMAGE=registry.corp.example/apache/airflow:2.10.5
+```
+
+```bash
+docker login registry.corp.example        # if the registry needs it
+make up defectdojo-up defectdojo-seed sync-full rbac verify
+make airflow-demo                          # optional: the real DAGs
+```
+
+Requirements on those images: the DefectDojo images must be the official `defectdojo/defectdojo-django` and
+`defectdojo/defectdojo-nginx` 2.40.x images or built `FROM` them (the compose file calls their `/wait-for-it.sh`
+and `/entrypoint-*.sh` scripts; the Kubernetes Helm chart uses the same two images), and amd64. The Airflow image
+must be based on the official `apache/airflow` 2.10 image (its entrypoint creates the `admin` user, and the compose
+file runs `standalone`). Nothing else is pulled: DefectDojo's database and broker use `repo-scan-postgres` and
+`repo-scan-valkey` from the air-gap tarball. DefectDojo (`DD_PORT`) and Airflow (`AIRFLOW_PORT`) listen on
+`127.0.0.1` only: open them in a browser on the test machine itself, or through an SSH tunnel
+(`ssh -L 8080:localhost:8080 -L 8088:localhost:8088 <test-machine>`), so that `DD_PUBLIC_URL=http://localhost:8080`
+works for the dashboard links. `make test-unit`, `make test-integration` and `make scan` need extra
+images (`python:3.8-slim-bookworm`, `python:3.12-slim`, `aquasec/trivy`) that are not in the bundle.
+
+**Inside the air gap, option B: a test instance of the corporate DefectDojo.** Point `.env` (`DD_API_URL`,
+`DD_PUBLIC_URL`, `DD_ADMIN_USER/PASSWORD`, `DD_SYNC_PASSWORD`, `DD_DEMO_USER_PASSWORD`) at it, then load the mock
+data with the Superset image (it has Python and `requests`):
+
+```bash
+IMG=ghcr.io/abralock/superset-clickhouse:<tag>
+SEED="docker run --rm --env-file .env -v $PWD/defectdojo:/s:ro --entrypoint /app/.venv/bin/python"
+# internal CA for HTTPS: add  -e REQUESTS_CA_BUNDLE=/ca.pem -v /path/corp-ca.pem:/ca.pem:ro  to SEED
+$SEED $IMG /s/seed.py --prefix TEST-                   # Product Types TEST-gateway, TEST-billing, ...
+$SEED $IMG /s/seed.py --prefix TEST- --print-mapping   # prints the product_suites INSERT; run it in ClickHouse
 make sync-full
 ```
 
@@ -510,8 +544,9 @@ Demo users exist only for testing. In production, run `setup_rbac.py --no-demo-u
 | `DD_VERIFY` | `true` (default), `false`, or a CA bundle path for DefectDojo TLS |
 | `CLICKHOUSE_SYNC_URL`, `CLICKHOUSE_VERIFY` | optional: full ClickHouse URL / TLS verify for the sync (default `http://CLICKHOUSE_HOST:CLICKHOUSE_PORT`) |
 | `DD_SYNC_GUARD_RATIO` | deletion guard threshold, default `0.8`, must be in (0, 1] (0 would disable the guard: the sync refuses to start); read by the CLI / `make sync-full`; the Airflow DAGs read `guard_ratio` from the `defectdojo_api` connection extra instead; not in `.env.example` |
-| `DD_PORT`, `DD_DB_PASSWORD`, `DD_SECRET_KEY`, `DD_CREDENTIAL_AES_256_KEY`, `DD_ADMIN_USER/PASSWORD`, `DD_DEMO_USER_PASSWORD` | dev/CI-only DefectDojo (`docker-compose.defectdojo.yml`, `seed.py`); not used in production |
-| `AIRFLOW_PORT`, `AIRFLOW_ADMIN_PASSWORD` | dev-only Airflow (`docker-compose.airflow.yml`) |
+| `DD_DJANGO_IMAGE`, `DD_NGINX_IMAGE` | DefectDojo images of the test compose file (default `defectdojo/defectdojo-*:2.40.3` from Docker Hub; inside the air gap the internal registry's copies) |
+| `DD_PORT`, `DD_DB_PASSWORD`, `DD_SECRET_KEY`, `DD_CREDENTIAL_AES_256_KEY`, `DD_ADMIN_USER/PASSWORD`, `DD_DEMO_USER_PASSWORD` | test-only DefectDojo (`docker-compose.defectdojo.yml`, `seed.py`); not used in production |
+| `AIRFLOW_IMAGE`, `AIRFLOW_PORT`, `AIRFLOW_ADMIN_PASSWORD` | test-only Airflow (`docker-compose.airflow.yml`; `AIRFLOW_IMAGE` also for `make dag-check`, default `apache/airflow:2.10.5`) |
 | `DEMO_USER_PASSWORD` | password for demo users (testing only) |
 | `TALISMAN_ENABLED` | `true` to enable Superset's CSP headers (recommended behind HTTPS) |
 

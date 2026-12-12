@@ -1,10 +1,11 @@
-# DEV/CI ONLY: Airflow 2.10 running the DefectDojo sync DAGs against this stack.
+# TEST ONLY: Airflow 2.10 running the DefectDojo sync DAGs against this stack.
 # Production uses the corporate Airflow: copy airflow/dags/ there and create the
 # connections defectdojo_api + clickhouse_scans and Variable defectdojo_public_url.
+# Inside the air gap, set AIRFLOW_IMAGE in .env to the internal registry's copy.
 #   make airflow-demo   (UI: http://localhost:${AIRFLOW_PORT:-8082}, user admin)
 services:
   airflow:
-    image: apache/airflow:2.10.5
+    image: ${AIRFLOW_IMAGE:-apache/airflow:2.10.5}
     profiles: ["airflow"]
     command: standalone
     ports:
