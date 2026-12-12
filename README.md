@@ -51,6 +51,7 @@ make scan     # vulnerability + secret/misconfig gate (Trivy)
 ```
 
 Until the first release publishes the two DefectDojo images, `make defectdojo-up` builds them locally (slow under amd64 emulation on Apple Silicon).
+Likewise, until the first release that publishes the Airflow image, `make airflow-demo` / `make build` build `docker/airflow` locally, which needs internet access.
 
 | Target | What it does |
 |---|---|
@@ -130,7 +131,8 @@ division role gets `1=0`, which shows nothing. Everything is declared in
 ## Air-gapped deployment
 
 1. Download the release assets: `airgap-images-amd64.tar.gz`, `deploy-bundle.tar.gz`, `SHA256SUMS` (and `airgap-defectdojo-amd64.tar.gz` and `airgap-airflow-amd64.tar.gz` for a test machine, see "Testing inside the air gap first" below).
-2. `sha256sum -c SHA256SUMS && gunzip -c airgap-images-amd64.tar.gz | docker load`
+2. `sha256sum -c --ignore-missing SHA256SUMS && gunzip -c airgap-images-amd64.tar.gz | docker load`
+   (`--ignore-missing` checks only the files you downloaded, because `SHA256SUMS` also lists the optional test archives; on macOS use `shasum -a 256 -c` on the files you have.)
 3. `tar xzf deploy-bundle.tar.gz && cp .env.example .env`, then set every secret.
 4. Replace `clickhouse/initdb/02_seed.sql` (demo `product_suites` mapping) with your real mapping, then run
    `docker compose up -d --wait`.

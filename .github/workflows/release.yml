@@ -5,8 +5,8 @@ name: release
 #      scans it, and refuses to publish if Trivy finds any fixable HIGH/CRITICAL
 #      vulnerability
 #   2. pushes the images to ghcr.io/<owner>/<image>:{6.1.0-r1,latest}: amd64 + arm64
-#      for the four production images, amd64 only for the two DefectDojo images
-#      (their upstream images exist for amd64 only)
+#      for the four production images and the Airflow image, amd64 only for the two
+#      DefectDojo images (their upstream images exist for amd64 only)
 #   3. attaches amd64 `docker save` bundles (airgap-images-amd64.tar.gz: the four
 #      production images; airgap-defectdojo-amd64.tar.gz: the two DefectDojo images;
 #      airgap-airflow-amd64.tar.gz: the hardened Airflow image)

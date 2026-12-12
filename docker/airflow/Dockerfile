@@ -46,7 +46,7 @@ RUN set -eux; \
 # (pip/_vendor/pkg_resources, listed in pip/_vendor/bom.cdx.json). The CVE is in
 # setuptools.package_index, which is not part of pip's vendored pkg_resources, so
 # this is a version-match finding. pip's default metadata backend is
-# importlib.metadata, so the copy is unused. Remove the venv pip's vendored module
+# importlib.metadata, so the copy is unused. Remove the vendored module of the airflow user's pip (user site, /home/airflow/.local)
 # with its bom.cdx.json / vendor.txt entries. Each step is asserted, so another
 # pip layout fails the build here instead of silently skipping the patch.
 #
@@ -56,7 +56,7 @@ RUN set -eux; \
 # /usr/share/python-wheels/pip-26.3.1-py3-none-any.whl (package python3-pip-whl,
 # which python3.13 depends on, so it cannot be removed). It still contains the
 # vendored pkg_resources, but it is a zip that no Python in the image imports,
-# and Trivy does not report it because the file is owned by an OS package.
+# and Trivy 0.77 does not report it (the file belongs to an OS package, and Trivy's Python analyzers do not open .whl archives).
 USER root
 RUN set -eux; export DEBIAN_FRONTEND=noninteractive; \
     dpkg-query -W -f='${Package}\n' > /tmp/pkgs.before; \
