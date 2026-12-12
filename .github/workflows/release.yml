@@ -1,10 +1,15 @@
 name: release
 
 # Publishing a GitHub release (tag like v6.1.0-r1):
-#   1. builds each of the four images, scans it, and refuses to publish if
-#      Trivy finds any fixable HIGH/CRITICAL vulnerability
-#   2. pushes amd64 + arm64 images to ghcr.io/<owner>/<image>:{6.1.0-r1,latest}
-#   3. attaches an amd64 `docker save` bundle + deploy files for the air gap
+#   1. builds each of the six images (four production, two DefectDojo for dev/CI),
+#      scans it, and refuses to publish if Trivy finds any fixable HIGH/CRITICAL
+#      vulnerability
+#   2. pushes the images to ghcr.io/<owner>/<image>:{6.1.0-r1,latest}: amd64 + arm64
+#      for the four production images, amd64 only for the two DefectDojo images
+#      (their upstream images exist for amd64 only)
+#   3. attaches amd64 `docker save` bundles (airgap-images-amd64.tar.gz: the four
+#      production images; airgap-defectdojo-amd64.tar.gz: the two DefectDojo images)
+#      + deploy files for the air gap
 on:
   release:
     types: [published]
@@ -29,15 +34,27 @@ jobs:
           - name: superset-clickhouse
             context: .
             file: docker/superset/Dockerfile
+            platforms: linux/amd64,linux/arm64
           - name: repo-scan-clickhouse
             context: docker/clickhouse
             file: docker/clickhouse/Dockerfile
+            platforms: linux/amd64,linux/arm64
           - name: repo-scan-postgres
             context: docker/postgres
             file: docker/postgres/Dockerfile
+            platforms: linux/amd64,linux/arm64
           - name: repo-scan-valkey
             context: docker/valkey
             file: docker/valkey/Dockerfile
+            platforms: linux/amd64,linux/arm64
+          - name: repo-scan-defectdojo
+            context: docker/defectdojo
+            file: docker/defectdojo/Dockerfile
+            platforms: linux/amd64
+          - name: repo-scan-defectdojo-nginx
+            context: docker/defectdojo-nginx
+            file: docker/defectdojo-nginx/Dockerfile
+            platforms: linux/amd64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -76,12 +93,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push (amd64 + arm64)
+      - name: Build and push
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platforms }}
           push: true
           tags: |
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
@@ -108,16 +125,27 @@ jobs:
           set -euo pipefail
           owner="$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')"
           tag="${RELEASE_TAG#v}"
-          images=""
+          pull_all() {
+            for n in "$@"; do
+              docker pull --platform linux/amd64 "ghcr.io/${owner}/${n}:${tag}"
+            done
+          }
+          images=()
           for n in superset-clickhouse repo-scan-clickhouse repo-scan-postgres repo-scan-valkey; do
-            img="ghcr.io/${owner}/${n}:${tag}"
-            docker pull --platform linux/amd64 "$img"
-            images="$images $img"
+            images+=("ghcr.io/${owner}/${n}:${tag}")
           done
-          docker save $images | gzip > airgap-images-amd64.tar.gz
+          pull_all superset-clickhouse repo-scan-clickhouse repo-scan-postgres repo-scan-valkey
+          docker save "${images[@]}" | gzip > airgap-images-amd64.tar.gz
+          # hardened DefectDojo images (dev/CI only): separate archive, not part of the production download
+          dd_images=()
+          for n in repo-scan-defectdojo repo-scan-defectdojo-nginx; do
+            dd_images+=("ghcr.io/${owner}/${n}:${tag}")
+          done
+          pull_all repo-scan-defectdojo repo-scan-defectdojo-nginx
+          docker save "${dd_images[@]}" | gzip > airgap-defectdojo-amd64.tar.gz
           # pin the bundle's .env.example to this exact release
           sed -i "s|^IMAGE_TAG=.*|IMAGE_TAG=${tag}|" .env.example
           tar czf deploy-bundle.tar.gz AGENTS.md README.md docs docker-compose.yml .env.example Makefile clickhouse superset docker \
             airflow defectdojo docker-compose.defectdojo.yml docker-compose.airflow.yml tests
-          sha256sum airgap-images-amd64.tar.gz deploy-bundle.tar.gz > SHA256SUMS
-          gh release upload "$RELEASE_TAG" airgap-images-amd64.tar.gz deploy-bundle.tar.gz SHA256SUMS --clobber
+          sha256sum airgap-images-amd64.tar.gz airgap-defectdojo-amd64.tar.gz deploy-bundle.tar.gz > SHA256SUMS
+          gh release upload "$RELEASE_TAG" airgap-images-amd64.tar.gz airgap-defectdojo-amd64.tar.gz deploy-bundle.tar.gz SHA256SUMS --clobber
