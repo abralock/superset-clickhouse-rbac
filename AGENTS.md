@@ -669,7 +669,7 @@ as upstream, and nothing changes the database schema (the build runs `makemigrat
 | **Code patch (a): django-tagulous 2.1.0 serializer** | forced by Django 5.2: tagulous 2.1.0 (DefectDojo's pin) wraps `django.core.serializers.python._get_model`, which Django 5.2 replaced with `Deserializer._get_model_from_node`. Without the patch every `loaddata` fails with `AttributeError`, including the one in migration `dojo.0106_role_model`, so **a fresh database cannot be migrated**. Same fix as tagulous 2.2.0 (and as the fork DefectDojo 2.54 pins). The Dockerfile replaces two lines in `tagulous/serializers/base.py`, **asserts each exact upstream line** (another tagulous version fails the build), and the check step loads the serializers |
 | **(b) Removed `/tmp/wheels`** | upstream leaves 128 wheels from its build there, including vulnerable versions (Django 5.1.2, urllib3 1.26.18, cryptography 43.0.3 ...). Nothing uses them at runtime; removing them keeps old vulnerable code out of the image |
 | **(c) Test-only: `tests/defectdojo/decode_vcr_cassettes.py`** | DefectDojo's JIRA vcr cassettes hold gzip bodies with `Content-Encoding: gzip`; vcrpy replay under urllib3 2 hands them over undecoded, so every JIRA test fails with `JSONDecodeError`. Upstream re-recorded them with plain bodies when it moved to urllib3 2 (commit `64c7c38e3b`, release 2.46.0, no code change). The script decodes the bodies (vcrpy's own `decode_response`) and runs for **both** images before the unit tests. Nothing in the images changes |
-| **(c) Test-only: unit-test runner runs as root** | `run_unittests.sh` runs the suite as root in the runner only (upstream CI does the same: tests write into `/app`, owned by root). The image itself runs as uid 1001, and the smoke test checks that |
+| **(c) Test-only: unit-test runner runs as root** | `run_unittests.sh` runs the suite as root in the runner only (upstream CI does the same: tests write into `/app`, owned by root). The image itself is not changed by this: its Dockerfile ends with `USER 1001` (`docker inspect` shows it) |
 
 **Python pin groups** (all exact `==`, each with its CVEs in the file). Several cross major versions or go past
 DefectDojo's own pins:
@@ -699,12 +699,19 @@ fails the job; ids that now pass are only reported). It runs on pull requests th
 2. Rescan the new **upstream** image with Trivy, review every pin (raise, drop or add), re-pin, and re-check that
    each Dockerfile patch still asserts (patch (a): the tagulous lines; DefectDojo may have moved to Django 5.2 or a
    newer tagulous, which makes it unnecessary). `make scan` must give 0 fixable HIGH/CRITICAL.
-3. Rerun the three test sets: `make defectdojo-up defectdojo-seed sync-full rbac verify` plus
-   `make test-integration` (includes `test_defectdojo_smoke.py` and the restart-on-existing-volume check), and the
-   `defectdojo-unittests` workflow.
-4. Record a new baseline: in `.github/workflows/defectdojo-unittests.yml` replace `2.40.3` everywhere (`UPSTREAM_IMAGE`,
-   `BASELINE`, the three `hashFiles(...)` conditions, the `out/defectdojo-unittest-baseline-2.40.3.txt` path in the
-   upstream step). Run the workflow by hand with `record_baseline` = true, download the `defectdojo-unittests`
+3. Rerun the three test sets:
+   1. DefectDojo's unit tests: the `defectdojo-unittests` workflow (opens on the PR; must add no failing id).
+   2. The demo and integration tests: `make defectdojo-up defectdojo-seed sync-full rbac verify test-integration`
+      (`test-integration` is `pytest tests/integration`; it includes `test_defectdojo_smoke.py`).
+   3. **Manual** restart check on an existing data volume (no test does this): with DefectDojo running and seeded,
+      `docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo stop`
+      (or `make defectdojo-down`), then `make defectdojo-up` on the same volumes. `dd-initializer` must exit 0 and
+      its log must end with `No migrations to apply.` (the new image must not migrate anything).
+4. Record a new baseline. In `.github/workflows/defectdojo-unittests.yml` replace `2.40.3` in every place
+   (`grep -n 2.40.3` shows all 7): header comment line 5 (baseline file name) and line 11 (`out/...` file name),
+   `UPSTREAM_IMAGE` (line 38), `BASELINE` (line 40), the `hashFiles(...)` condition of the upstream step (line 48) and
+   of the compare step (line 57), and the output path in the upstream step's `run:` (line 49). Run the workflow by
+   hand with `record_baseline` = true, download the `defectdojo-unittests`
    artifact, commit `out/defectdojo-unittest-baseline-<new version>.txt` as
    `tests/fixtures/defectdojo-unittest-baseline-<new version>.txt` and delete the old file. Also update
    `docker-compose.defectdojo.yml`/`.env.example`/docs that say 2.40.3. Without a committed baseline the workflow runs
@@ -744,7 +751,7 @@ fails the job; ids that now pass are only reported). It runs on pull requests th
 | DefectDojo shows 403 "you don't have permission" after clicking a link | the manager's DefectDojo account has no role on that Product Type (Writer is needed to mark false positive). DefectDojo permissions are separate from Superset's: align them |
 | "Findings to review" shows `Unknown expression identifier` | Superset 6.1 raw-mode tables do not expand calculated columns on ClickHouse (it rewrites `` `col` `` to `"col"`); the chart is built in **aggregate** mode by `setup_rbac.py`. Rerun `make rbac` |
 | DefectDojo image build fails with `requirements-security.txt was reviewed for X, image is Y` | `DEFECTDOJO_VERSION` (or the base image) changed without reviewing the pins. Follow "Bumping the DefectDojo version" in §8, then set the `# reviewed-for:` line. Do not just edit the line |
-| CI job `defectdojo-images` (or the release) fails with a fixable HIGH/CRITICAL in `repo-scan-defectdojo` / `-nginx` | a CVE published after the last build. Run `make build scan-defectdojo` to see it, raise the pin in `docker/defectdojo/requirements-security.txt` (nginx/Debian packages are fixed by rebuilding), rerun the three test sets (§8). The release matrix is fail-fast: until fixed, **no image of the release is published**, not only the DefectDojo ones. Only the `defectdojo-images` job fails in CI; the main job does not scan these images |
+| CI job `defectdojo-images` (or the release) fails with a fixable HIGH/CRITICAL in `repo-scan-defectdojo` / `-nginx` | a CVE published after the last build. Run `make build scan-defectdojo` to see it, raise the pin in `docker/defectdojo/requirements-security.txt` (nginx/Debian packages are fixed by rebuilding), rerun the three test sets (§8 "Bumping the DefectDojo version", step 3). The release matrix is fail-fast: until fixed, **no image of the release is published**, not only the DefectDojo ones. Only the `defectdojo-images` job fails in CI; the main job does not scan these images |
 | Test DefectDojo runs unhardened images (Docker Hub names in `docker compose ... config`) | `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` set in an old `.env` (copied from v6.1.0-r4). Delete or comment them (§5 upgrade note) |
 | ClickHouse init did not run | init scripts run only on an **empty** data volume; `make reset` (destroys data) or apply the SQL manually |
 | `ACCESS_DENIED` writing from Superset | expected: `superset_ro` is read-only |

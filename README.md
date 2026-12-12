@@ -126,7 +126,7 @@ division role gets `1=0`, which shows nothing. Everything is declared in
 
 ## Air-gapped deployment
 
-1. Download the release assets: `airgap-images-amd64.tar.gz`, `deploy-bundle.tar.gz`, `SHA256SUMS` (and `airgap-defectdojo-amd64.tar.gz` for a test machine, step below).
+1. Download the release assets: `airgap-images-amd64.tar.gz`, `deploy-bundle.tar.gz`, `SHA256SUMS` (and `airgap-defectdojo-amd64.tar.gz` for a test machine, see "Testing inside the air gap first" below).
 2. `sha256sum -c SHA256SUMS && gunzip -c airgap-images-amd64.tar.gz | docker load`
 3. `tar xzf deploy-bundle.tar.gz && cp .env.example .env`, then set every secret.
 4. Replace `clickhouse/initdb/02_seed.sql` (demo `product_suites` mapping) with your real mapping, then run
