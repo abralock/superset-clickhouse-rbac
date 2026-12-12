@@ -16,4 +16,9 @@
 # copy of pkg_resources that pip 26.3 / 26.3.1 vendors, listed in pip's own
 # pip/_vendor/bom.cdx.json. A setuptools pin cannot fix it (setuptools is not
 # installed in the stock image and pinning it would add a package); the Dockerfile
-# removes the vendored copy instead.
+# removes the vendored copy from the venv pip and purges the Debian python3-pip
+# package, which carries the same copy. CVE-2025-47273 is in
+# setuptools.package_index, which pip's vendored pkg_resources does not contain
+# (a version-match finding). The pip wheel /usr/share/python-wheels/pip-26.3.1-py3-none-any.whl
+# (python3-pip-whl, required by python3.13) still contains it: it stays, no
+# Python in the image imports it, and Trivy does not report it (OS-package-owned file).
