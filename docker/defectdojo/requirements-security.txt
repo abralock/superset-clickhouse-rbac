@@ -1,0 +1,39 @@
+# Python packages upgraded on top of defectdojo/defectdojo-django (see Dockerfile).
+#
+# Each line is the lowest version that fixes every fixable HIGH/CRITICAL CVE Trivy
+# (aquasec/trivy:0.77.0, --ignore-unfixed) reports for that package in the stock
+# image, or the lowest version another upgrade below requires. Exact pins only.
+# Several cross a major version or go past DefectDojo's own pins (Django 5.1 -> 5.2,
+# urllib3 1.26 -> 2, oauthlib 3 -> 4, social-auth-core 4 -> 5, ...); the build checks
+# them with pip check, manage.py check and makemigrations --check, and DefectDojo's
+# unit tests run on the result in CI.
+#
+# The pins were chosen for ONE DefectDojo release. The build fails unless the line
+# below equals the image's DEFECTDOJO_VERSION and dojo.__version__: after a version
+# bump, rescan the new upstream image, review every pin, then update this line.
+#
+# reviewed-for: 2.40.3
+
+# --- security upgrades ------------------------------------------------------
+Django==5.2.17                # CVE-2025-64459 CVE-2024-53908 CVE-2025-57833 CVE-2025-59681 CVE-2025-64458 CVE-2026-15307 (5.1.x has no fix for the last one)
+GitPython==3.2.1              # CVE-2026-78676 CVE-2026-114145 CVE-2026-42215 CVE-2026-42284 CVE-2026-44243 CVE-2026-44244 CVE-2026-67322 CVE-2026-67323 CVE-2026-67325 CVE-2026-69097 CVE-2026-76218 CVE-2026-76219 CVE-2026-76220 CVE-2026-76222 CVE-2026-78675 CVE-2026-78677 CVE-2026-87817 CVE-2026-87819 GHSA-23mf-xhv8-69c2 GHSA-3f7w-8rr8-f37f GHSA-6p8h-3wgx-97gf GHSA-94p4-4cq8-9g67 GHSA-f9j4-qggq-h239 GHSA-fjr4-x663-mwxc GHSA-jm78-9fvv-mhgr GHSA-m64x-33q8-m5h7 GHSA-mv93-w799-cj2w GHSA-r9mr-m37c-5fr3 GHSA-w8jc-g24h-crhw
+PyJWT==2.14.0                 # CVE-2026-102268 CVE-2026-102267 CVE-2026-102271 CVE-2026-32597 CVE-2026-48526 GHSA-pxh4-856f-4h89
+asteval==1.0.6                # CVE-2025-24359 GHSA-vp47-9734-prjw
+certifi==2026.10.18           # CVE-2026-144304
+cryptography==50.0.0          # CVE-2026-26007 CVE-2026-69249 GHSA-537c-gmf6-5ccf CVE-2026-69247 (49.0.0 fixes the first three, 50.0.0 the last)
+djangorestframework==3.18.2   # CVE-2026-114136 CVE-2026-114137 CVE-2026-114138
+lxml==6.1.0                   # CVE-2026-41066
+oauthlib==4.0.1               # CVE-2026-118669 CVE-2026-49272 (4.0.0 fixes only the first)
+pillow==13.0.0                # CVE-2026-112393 CVE-2026-112398 CVE-2026-112403 CVE-2026-112900 CVE-2026-96639 CVE-2026-112390 CVE-2026-112392 CVE-2026-112397 CVE-2026-112399 CVE-2026-112400 CVE-2026-112402 CVE-2026-112404 CVE-2026-112406 CVE-2026-112892 CVE-2026-112893 CVE-2026-112894 CVE-2026-112895 CVE-2026-112896 CVE-2026-112897 CVE-2026-112902 CVE-2026-128067 CVE-2026-25990 CVE-2026-40192 CVE-2026-42311 CVE-2026-54058 CVE-2026-54059 CVE-2026-54060 CVE-2026-55379 CVE-2026-55380 CVE-2026-59197 CVE-2026-59199 CVE-2026-59200 CVE-2026-59204 CVE-2026-59205 CVE-2026-96637 CVE-2026-96640 CVE-2026-96642 CVE-2026-96643 CVE-2026-96644 CVE-2026-96778
+pyOpenSSL==26.4.0             # CVE-2026-27459 (fixed in 26.0.0; 26.4.0 is the first that accepts cryptography 50)
+setuptools==80.10.2           # CVE-2024-6345 CVE-2025-47273, and its vendored copies: wheel CVE-2026-24049 (80.10.2 is the first to vendor wheel 0.46.3), jaraco.context CVE-2026-23949 (dropped in 80.10.1). Stay below 82: it drops pkg_resources, which django-polymorphic 3.1.0 imports
+social-auth-core==5.0.0       # CVE-2026-57178
+sqlparse==0.6.0               # CVE-2026-54284 CVE-2026-59893 CVE-2026-71491
+urllib3==2.8.0                # CVE-2025-66418 CVE-2025-66471 CVE-2026-21441 CVE-2026-44431 CVE-2026-97687 CVE-2026-97689
+vcrpy==8.2.1                  # GHSA-rpj2-4hq8-938g (test-only library, installed by upstream)
+wheel==0.46.2                 # CVE-2026-24049
+
+# --- required by the upgrades above (no CVE of their own) -------------------
+cffi==2.0.0                   # cryptography>=49 requires cffi>=2.0.0
+pysaml2==7.5.5                # pyOpenSSL 26 has no OpenSSL.crypto.verify, which pysaml2 7.5.0 (saml2/cert.py) calls; 7.5.1-7.5.4 require pyOpenSSL<24.3, 7.5.5 requires >=26.0.0
+requests==2.34.0              # social-auth-core 5.0.0 requires requests>=2.34.0
