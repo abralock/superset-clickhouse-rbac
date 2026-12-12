@@ -1,6 +1,7 @@
-# DEV/CI ONLY: a real DefectDojo 2.40.3 to demonstrate the sync end to end.
-# Not shipped, not scanned (not in `make scan` / `make save` / the release).
-# The corporate network already runs DefectDojo; point .env at it instead.
+# TEST ONLY: a real DefectDojo 2.40.3 to demonstrate and test the sync end to end.
+# The DefectDojo images are not shipped or scanned (not in `make scan` / `make save` / the release).
+# Inside the air gap, set DD_DJANGO_IMAGE / DD_NGINX_IMAGE in .env to the copies in the internal
+# registry (the ones the corporate DefectDojo runs), or point .env at a test DefectDojo instead.
 #
 # Merged into the main project (same default network, so the sync reaches it
 # as http://defectdojo-nginx:8080):
@@ -8,11 +9,13 @@
 # Use `make defectdojo-up`, `make defectdojo-seed`, `make defectdojo-down`.
 #
 # Services follow DefectDojo's own 2.40.3 docker-compose.yml, minus the
-# extra_settings bind mount. Postgres and Redis are DefectDojo's own.
+# extra_settings bind mount. Its database and Celery broker run on this project's
+# hardened repo-scan-postgres / repo-scan-valkey images (already in the air-gap
+# bundle, 0 fixable HIGH/CRITICAL) instead of upstream postgres / redis.
 # The DefectDojo images are published for linux/amd64 only (emulated on arm64).
 
 x-dd-django: &dd-django
-  image: defectdojo/defectdojo-django:2.40.3
+  image: ${DD_DJANGO_IMAGE:-defectdojo/defectdojo-django:2.40.3}
   platform: linux/amd64
   profiles: ["defectdojo"]
   environment: &dd-env
@@ -31,7 +34,7 @@ x-dd-django: &dd-django
 
 services:
   defectdojo-nginx:
-    image: defectdojo/defectdojo-nginx:2.40.3
+    image: ${DD_NGINX_IMAGE:-defectdojo/defectdojo-nginx:2.40.3}
     platform: linux/amd64
     profiles: ["defectdojo"]
     environment:
@@ -77,7 +80,7 @@ services:
     restart: "no"
 
   dd-postgres:
-    image: postgres:17.0-alpine
+    image: ${IMAGE_REGISTRY:-ghcr.io/abralock}/repo-scan-postgres:${IMAGE_TAG:-latest}
     profiles: ["defectdojo"]
     environment:
       POSTGRES_DB: defectdojo
@@ -87,7 +90,7 @@ services:
       - dd_postgres:/var/lib/postgresql/data
 
   dd-redis:
-    image: redis:7.2.5-alpine
+    image: ${IMAGE_REGISTRY:-ghcr.io/abralock}/repo-scan-valkey:${IMAGE_TAG:-latest}
     profiles: ["defectdojo"]
 
   # Mock data + users through the DefectDojo API. Runs on the existing

@@ -49,8 +49,8 @@ make scan     # vulnerability + secret/misconfig gate (Trivy)
 |---|---|
 | `make up` | start Superset, ClickHouse, Postgres, Valkey on http://localhost:8088 (builds images if needed) |
 | `make migrate` | apply the idempotent ClickHouse migration (a fresh volume already has it) |
-| `make defectdojo-up` | **dev only:** DefectDojo 2.40.3 on http://localhost:8080. Waits for the initializer, then the API: the first start takes several minutes, and the images are amd64-only (slow under emulation on Apple Silicon) |
-| `make defectdojo-seed` | **dev only:** ~2,000 mock findings and the users `payments_manager` / `retail_manager` (idempotent) |
+| `make defectdojo-up` | **test only:** DefectDojo 2.40.3 on http://localhost:8080. Waits for the initializer, then the API: the first start takes several minutes, and the images are amd64-only (slow under emulation on Apple Silicon) |
+| `make defectdojo-seed` | **test only:** ~2,000 mock findings and the users `payments_manager` / `retail_manager` (idempotent) |
 | `make sync-full` | copy all findings from DefectDojo into ClickHouse (`make sync` = incremental) |
 | `make rbac` | database, dataset, roles, RLS rules, dashboard, demo users |
 | `make verify` | logs in as every demo user and checks the rows they get |
@@ -130,8 +130,13 @@ division role gets `1=0`, which shows nothing. Everything is declared in
 5. `make rbac-prod` (same as `make rbac`, without demo users).
 6. Import `airflow/dags/` into your Airflow 2.10, create the connections `defectdojo_api` and
    `clickhouse_scans`, run the full DAG once (AGENTS.md §5). The DefectDojo and Airflow **images are not in the
-   bundle**: point at the corporate instances, and test first against a **test** DefectDojo with
-   `defectdojo/seed.py --prefix <PFX>` and the mapping printed by `--print-mapping`.
+   bundle** (the corporate network already runs both).
+
+**Testing inside the air gap first:** on a test machine, set `DD_DJANGO_IMAGE`, `DD_NGINX_IMAGE` and
+`AIRFLOW_IMAGE` in `.env` to the internal registry's copies of the corporate DefectDojo 2.40 and Airflow 2.10
+images, then run the same `make up defectdojo-up defectdojo-seed sync-full rbac verify` as locally (AGENTS.md §5,
+"Inside the air gap"). Or point `.env` at a test instance of the corporate DefectDojo and load mock data with
+`defectdojo/seed.py --prefix <PFX>`.
 
 Upgrading an existing **Superset 4.1.x** instance: back up the metadata DB, then point
 `.env` at it and start `superset-init` (runs the migrations). A 4.1.1 DB with these RLS
@@ -153,8 +158,8 @@ clickhouse/initdb/    product_suites, read-only user, demo suite mapping
 clickhouse/migrations/ idempotent DefectDojo layout (table, view, sync user)
 airflow/dags/         sync DAGs + dd_sync package (also the CLI behind make sync)
 defectdojo/seed.py    mock data for a (test) DefectDojo
-docker-compose.defectdojo.yml, docker-compose.airflow.yml   dev/CI only (their images are not shipped;
-                      the files are included for reference/testing)
+docker-compose.defectdojo.yml, docker-compose.airflow.yml   test only (their images are not shipped; inside
+                      the air gap they run on the internal registry's images)
 superset/             rbac.yaml, setup_rbac.py, verify_rls.py
 .github/workflows/    ci.yml (scan gate + e2e RLS test), release.yml (ghcr.io + air-gap bundle)
 ```

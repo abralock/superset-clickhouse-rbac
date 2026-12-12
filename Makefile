@@ -3,6 +3,7 @@ REGISTRY ?= $(shell grep -E '^IMAGE_REGISTRY=' .env 2>/dev/null | cut -d= -f2 ||
 TAG      ?= $(shell grep -E '^IMAGE_TAG=' .env 2>/dev/null | cut -d= -f2 || echo latest)
 DD_PORT  ?= $(or $(shell grep -E '^DD_PORT=' .env 2>/dev/null | cut -d= -f2),8080)
 AIRFLOW_PORT ?= $(or $(shell grep -E '^AIRFLOW_PORT=' .env 2>/dev/null | cut -d= -f2),8082)
+AIRFLOW_IMAGE ?= $(or $(shell grep -E '^AIRFLOW_IMAGE=' .env 2>/dev/null | cut -d= -f2-),apache/airflow:2.10.5)
 IMAGES   := superset-clickhouse repo-scan-clickhouse repo-scan-postgres repo-scan-valkey
 TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
             -v $(CURDIR):/src:ro aquasec/trivy:0.77.0
@@ -10,7 +11,7 @@ TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v triv
 .PHONY: up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-repo logs save sync sync-full \
         defectdojo-up defectdojo-seed defectdojo-down airflow-demo dag-check
 
-# Dev/CI-only DefectDojo 2.40.3 (never in IMAGES, scan or save).
+# Test-only DefectDojo 2.40.3 (its images are never in IMAGES, scan or save).
 DDCOMPOSE   := docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo
 DD_SERVICES := dd-postgres dd-redis dd-initializer dd-uwsgi dd-celerybeat dd-celeryworker defectdojo-nginx
 
@@ -74,8 +75,10 @@ sync:                 ## Incremental DefectDojo -> ClickHouse sync (profile "syn
 sync-full:            ## Full DefectDojo -> ClickHouse sync with tombstones
 	$(COMPOSE) run --rm dd-sync full
 
-defectdojo-up: .env   ## Dev only: start DefectDojo 2.40.3 and wait for its API (first start: minutes)
-	$(DDCOMPOSE) up -d $(DD_SERVICES)
+defectdojo-up: .env   ## Test only: start DefectDojo 2.40.3 and wait for its API (first start: minutes)
+	@# A first start can fail with "failed to mkdir ... file exists": Docker races while several
+	@# containers populate the new shared dd_media volume. A second `up` succeeds.
+	$(DDCOMPOSE) up -d $(DD_SERVICES) || $(DDCOMPOSE) up -d $(DD_SERVICES)
 	@# The API answers long before dd-initializer has migrated the DB and created the
 	@# admin user, so wait for the initializer to exit 0 first, then for the API.
 	@# DRF answers an anonymous /api/v2/ with 403 in 2.40.3 (session auth listed first), not 401.
@@ -95,10 +98,10 @@ defectdojo-up: .env   ## Dev only: start DefectDojo 2.40.3 and wait for its API 
 	echo "DefectDojo not ready within 900 s; dd-initializer logs:"; \
 	$(DDCOMPOSE) logs --no-color --tail 200 dd-initializer; exit 1
 
-defectdojo-seed:      ## Dev only: idempotent mock data + users in DefectDojo
+defectdojo-seed:      ## Test only: idempotent mock data + users in DefectDojo
 	$(DDCOMPOSE) run --rm dd-seed
 
-defectdojo-down:      ## Dev only: stop DefectDojo, keep its data
+defectdojo-down:      ## Test only: stop DefectDojo, keep its data
 	$(DDCOMPOSE) down $(DD_SERVICES)
 
 AFCOMPOSE := docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow
@@ -114,5 +117,5 @@ airflow-demo: .env    ## Dev Airflow 2.10 with the sync DAGs (http://localhost:$
 	echo "Airflow did not answer within 300 s; logs:"; \
 	$(AFCOMPOSE) logs --no-color --tail 200 airflow; exit 1
 
-dag-check:            ## Parse the DAGs in the real Airflow 2.10.5 image
-	docker run --rm -v $(CURDIR)/airflow/dags:/opt/airflow/dags:ro apache/airflow:2.10.5 bash -c "airflow db migrate >/dev/null 2>&1 && python -c \"from airflow.models import DagBag; d=DagBag('/opt/airflow/dags', include_examples=False); assert not d.import_errors, d.import_errors; assert {'defectdojo_sync_incremental','defectdojo_sync_full'} <= set(d.dag_ids), d.dag_ids; print('dag-check OK')\""
+dag-check:            ## Parse the DAGs in the real Airflow 2.10 image (AIRFLOW_IMAGE)
+	docker run --rm -v $(CURDIR)/airflow/dags:/opt/airflow/dags:ro $(AIRFLOW_IMAGE) bash -c "airflow db migrate >/dev/null 2>&1 && python -c \"from airflow.models import DagBag; d=DagBag('/opt/airflow/dags', include_examples=False); assert not d.import_errors, d.import_errors; assert {'defectdojo_sync_incremental','defectdojo_sync_full'} <= set(d.dag_ids), d.dag_ids; print('dag-check OK')\""
