@@ -1,20 +1,46 @@
-# TEST ONLY: Airflow 2.10 running the DefectDojo sync DAGs against this stack.
+# TEST ONLY: Airflow running the DefectDojo sync DAGs against this stack.
+# Default image: the hardened Airflow 3.4.1 (docker/airflow, built by `make build`, gated by
+# `make scan-airflow`, shipped separately by `make save-airflow`).
+# Set AIRFLOW_IMAGE in .env only to run another copy, e.g. apache/airflow:2.10.5 to test the
+# corporate 2.10 (the DAG file supports both).
 # Production uses the corporate Airflow: copy airflow/dags/ there and create the
 # connections defectdojo_api + clickhouse_scans and Variable defectdojo_public_url.
-# Inside the air gap, set AIRFLOW_IMAGE in .env to the internal registry's copy.
-#   make airflow-demo   (UI: http://localhost:${AIRFLOW_PORT:-8082}, user admin)
+#   make airflow-demo   (UI: http://localhost:${AIRFLOW_PORT:-8082}, user admin / AIRFLOW_ADMIN_PASSWORD)
 services:
   airflow:
-    image: ${AIRFLOW_IMAGE:-apache/airflow:2.10.5}
+    image: ${AIRFLOW_IMAGE:-${IMAGE_REGISTRY:-ghcr.io/abralock}/repo-scan-airflow:${IMAGE_TAG:-latest}}
+    build:
+      context: docker/airflow
     profiles: ["airflow"]
-    command: standalone
+    # Airflow 3 (simple auth manager): user admin:admin (role admin), password read from the passwords
+    # file, which is (re)written from AIRFLOW_ADMIN_PASSWORD at every start. Without that file, Airflow
+    # would generate a random password. Airflow 2.10 ignores the file and uses the FAB user created by
+    # the image entrypoint (_AIRFLOW_WWW_USER_*). `bash` as first word: the entrypoint still runs the
+    # DB migration and user creation, then execs bash, which execs `airflow standalone`.
+    command:
+      - bash
+      - -c
+      - |
+        python - <<'EOF'
+        import json, os
+        f = os.environ["AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE"]
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as out:
+            json.dump({"admin": os.environ["AIRFLOW_ADMIN_PASSWORD"]}, out)
+        EOF
+        exec airflow standalone
     ports:
       - "127.0.0.1:${AIRFLOW_PORT:-8082}:8080"
     volumes:
       - ./airflow/dags:/opt/airflow/dags:ro
     environment:
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
-      # The image entrypoint creates the admin user (standalone alone would generate a random password).
+      # Airflow 3: simple auth manager user and its passwords file (written by the command above).
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/simple_auth_manager_passwords.json
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+      # Airflow 2.10 (AIRFLOW_IMAGE override): the image entrypoint creates the FAB admin user
+      # (standalone alone would generate a random password). On Airflow 3 the entrypoint skips it.
       _AIRFLOW_DB_MIGRATE: "true"
       _AIRFLOW_WWW_USER_CREATE: "true"
       _AIRFLOW_WWW_USER_USERNAME: admin

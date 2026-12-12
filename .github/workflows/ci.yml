@@ -4,11 +4,13 @@ name: ci
 # and the two hardened DefectDojo images, block on any fixable HIGH/CRITICAL
 # vulnerability in the four production images or any repo secret/misconfiguration,
 # then start the full stack with the hardened DefectDojo, sync it into ClickHouse,
-# prove RLS works for every demo user, and run one real Airflow task.
-# The DefectDojo images are scanned in their own job (defectdojo-images), so a
-# CVE published later in DefectDojo's base fails only that job, not this one.
-# They are released (release.yml) but not part of airgap-images-amd64.tar.gz (they ship in airgap-defectdojo-amd64.tar.gz).
-# Airflow stays test-only: never built, scanned, saved or released.
+# prove RLS works for every demo user, and run one real task on the hardened
+# Airflow 3.4.1 image. The DAGs are also parse-checked on apache/airflow:2.10.5.
+# The DefectDojo images are scanned in their own job (defectdojo-images) and the
+# Airflow image in airflow-image, so a CVE published later in a third-party base
+# fails only that job, not this one.
+# They are released (release.yml) but not part of airgap-images-amd64.tar.gz (they
+# ship in airgap-defectdojo-amd64.tar.gz and airgap-airflow-amd64.tar.gz).
 on:
   push:
     branches: [main]
@@ -28,10 +30,14 @@ jobs:
         run: cp .env.example .env
       - name: Unit tests (Python 3.8)
         run: make test-unit
-      - name: DAG parse check (Airflow 2.10.5)
-        run: make dag-check
       - name: Build images
         run: docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo build
+      - name: Build hardened Airflow image
+        run: docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow build airflow
+      - name: DAG parse check (hardened Airflow 3.4.1)
+        run: make dag-check
+      - name: DAG parse check (Airflow 2.10.5, the corporate version)
+        run: make dag-check AIRFLOW_IMAGE=apache/airflow:2.10.5
       - name: Vulnerability gate (four production images + repo)
         run: make scan-images scan-repo
       - name: Start stack
@@ -61,3 +67,15 @@ jobs:
         run: docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo build dd-initializer defectdojo-nginx
       - name: Vulnerability gate (DefectDojo images)
         run: make scan-defectdojo
+
+  airflow-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Prepare env
+        run: cp .env.example .env
+      - name: Build hardened Airflow image
+        run: docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow build airflow
+      - name: Vulnerability gate (Airflow image)
+        run: make scan-airflow

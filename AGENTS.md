@@ -21,7 +21,7 @@ DefectDojo. Built on:
 |---|---|---|
 | Apache Superset | **6.1.0** | Dashboards, login, role-based access, Row Level Security (RLS) |
 | DefectDojo | 2.40 (already running in the corporate network; test copy 2.40.3) | Source of truth for findings and their status |
-| Airflow | 2.10 (already running in the corporate network) | Runs the sync DAGs `defectdojo_sync_incremental` / `defectdojo_sync_full` |
+| Airflow | 2.10 (already running in the corporate network; the DAG file also runs on 3.x, §5 "Moving the corporate Airflow from 2.10 to 3"). The test sandbox runs our hardened 3.4.1 image | Runs the sync DAGs `defectdojo_sync_incremental` / `defectdojo_sync_full` |
 | ClickHouse | 25.8 LTS | Stores the findings: table `security.defectdojo_findings`, view `security.repo_scan_results` (the Superset dataset) |
 | PostgreSQL | 17 (alpine) | Superset's own metadata DB (users, roles, dashboards, RLS rules) |
 | Valkey | 8 (alpine) | Cache (Redis-compatible, BSD licence) |
@@ -47,7 +47,7 @@ RLS test cases pass on a migrated 4.1.1 DB).
 ## 2. Architecture and data flow
 
 ```
- scanners ─► DefectDojo 2.40 ──GET /api/v2/findings/?related_fields=true──► Airflow 2.10 DAG (or `make sync`)
+ scanners ─► DefectDojo 2.40 ──GET /api/v2/findings/?related_fields=true──► Airflow DAG (or `make sync`)
                                                                  │ lookup product_suite → division
                                                                  │ (security.product_suites)
                                                                  ▼   user dd_sync (INSERT)
@@ -88,15 +88,16 @@ Test only (local, CI, and a test machine inside the air gap). Two more images, u
 
 These two images are scanned by the same gate (`make scan-defectdojo`, 0 fixable HIGH/CRITICAL, CI job
 `defectdojo-images`) but are **not** in `airgap-images-amd64.tar.gz` (that file keeps exactly the four production
-images). They ship separately as `airgap-defectdojo-amd64.tar.gz` (`make save-defectdojo`). The **Airflow** image is
-never shipped and not scanned: the corporate network already runs it; set `AIRFLOW_IMAGE` in `.env` to the internal
-registry's copy (§5 "Inside the air gap"). The two **compose files** are included in the deploy bundle and in
-`/app/docs/`:
+images). They ship separately as `airgap-defectdojo-amd64.tar.gz` (`make save-defectdojo`). The test-only **Airflow**
+image `ghcr.io/abralock/repo-scan-airflow` (hardened Airflow 3.4.1, amd64 + arm64, §8) is the seventh image: also gated
+(`make scan-airflow`, CI job `airflow-image`), also not in `airgap-images-amd64.tar.gz`, shipped as
+`airgap-airflow-amd64.tar.gz` (`make save-airflow`). The corporate network already runs its own Airflow, so production
+never needs it. The two **compose files** are included in the deploy bundle and in `/app/docs/`:
 
 | Compose file | Make target | What |
 |---|---|---|
 | `docker-compose.defectdojo.yml` | `make defectdojo-up`, `defectdojo-seed`, `defectdojo-down` | DefectDojo 2.40.3 on the hardened images above (`DD_DJANGO_IMAGE`: uwsgi, celery, initializer; `DD_NGINX_IMAGE`: nginx; override only to use other copies). Its database and Celery broker run on this project's hardened `repo-scan-postgres` / `repo-scan-valkey` images. UI on `${DD_PORT:-8080}` |
-| `docker-compose.airflow.yml` | `make airflow-demo` | `AIRFLOW_IMAGE` (default `apache/airflow:2.10.5`) standalone with `airflow/dags` mounted and both connections preset, UI on `${AIRFLOW_PORT:-8082}` (user `admin`, password `AIRFLOW_ADMIN_PASSWORD`) |
+| `docker-compose.airflow.yml` | `make airflow-demo` (`make dag-check` does not use this file: it runs `docker run $(AIRFLOW_IMAGE)`) | Hardened Airflow 3.4.1 (`${IMAGE_REGISTRY}/repo-scan-airflow:${IMAGE_TAG}`; `AIRFLOW_IMAGE` overrides it) running `airflow standalone` with `airflow/dags` mounted and both connections and the Variable preset, UI on `${AIRFLOW_PORT:-8082}` (user `admin`, password `AIRFLOW_ADMIN_PASSWORD`) |
 
 In production you may already have Postgres / ClickHouse / a cache: point the
 `.env` variables at them and run only `superset-init` + `superset`.
@@ -121,16 +122,17 @@ docker/superset/bootstrap.sh      db upgrade + create admin + superset init
 docker/{clickhouse,postgres,valkey}/Dockerfile   patched supporting images
 docker/defectdojo/                hardened DefectDojo app image (Dockerfile + requirements-security.txt, see §8); amd64
 docker/defectdojo-nginx/Dockerfile   hardened DefectDojo nginx image; amd64
+docker/airflow/                   hardened test Airflow 3.4.1 image (Dockerfile + requirements-security.txt, see §8); amd64 + arm64
 clickhouse/initdb/01_schema.sh    product_suites + read-only user; calls the migration below (runs once on empty volume)
 clickhouse/initdb/02_seed.sql     SYNTHETIC product_suites mapping for the demo (suite names = DefectDojo Product Types)
 clickhouse/migrations/001_defectdojo.sh   idempotent: table defectdojo_findings, view repo_scan_results, user dd_sync,
                                   renames an old repo_scan_results TABLE to repo_scan_results_legacy (`make migrate`)
-airflow/dags/defectdojo_clickhouse_sync.py   the two DAGs (thin wrappers)
+airflow/dags/defectdojo_clickhouse_sync.py   the two DAGs (thin wrappers; run on Airflow 3.4.1 and 2.10)
 airflow/dags/dd_sync/             sync logic, plain Python 3.8+ with only `requests`; no Airflow imports
                                   (also the CLI: `python -m dd_sync incremental|full`)
 defectdojo/seed.py                mock data + users in a DefectDojo (`--prefix`, `--print-mapping`)
 docker-compose.defectdojo.yml     test only: DefectDojo 2.40.3 on the hardened images
-docker-compose.airflow.yml        test only: Airflow 2.10 with the DAGs
+docker-compose.airflow.yml        test only: hardened Airflow 3.4.1 (docker/airflow) with the DAGs; `AIRFLOW_IMAGE` overrides the image
 tests/unit, tests/integration     unit tests (no stack) and end-to-end tests (stack + DefectDojo); tests/integration/test_defectdojo_smoke.py
                                   is the UI smoke test of the DefectDojo images (login, static files, close form, import)
 tests/defectdojo/                 run_unittests.sh (DefectDojo's own unit tests in an image), compare_unittests.py (diff against the
@@ -140,9 +142,9 @@ tests/perf/view_bench.sh          benchmark of the view at 1M/5M findings (not r
 superset/rbac.yaml                *** the access model: divisions, roles, users ***
 superset/setup_rbac.py            applies rbac.yaml to Superset (idempotent); also builds the dashboard
 superset/verify_rls.py            proves each user sees exactly the right rows
-.github/workflows/ci.yml               build + vulnerability gate + end-to-end RLS test; job `defectdojo-images` gates the two DefectDojo images
+.github/workflows/ci.yml               build + vulnerability gate + end-to-end RLS test; job `defectdojo-images` gates the two DefectDojo images, job `airflow-image` the Airflow image
 .github/workflows/defectdojo-unittests.yml   DefectDojo's unit tests on the hardened image vs the upstream baseline (§8)
-.github/workflows/release.yml     publishes six images to ghcr.io + air-gap bundle (two tarballs for images)
+.github/workflows/release.yml     publishes seven images to ghcr.io + air-gap bundle (three image tarballs: production, DefectDojo, Airflow)
 ```
 
 Inside the Superset image:
@@ -251,7 +253,7 @@ use the `docker compose exec ...` command shown in the `Makefile`.
 ### First deployment (air-gapped)
 
 1. Transfer the release files `airgap-images-amd64.tar.gz`, `deploy-bundle.tar.gz`, `SHA256SUMS`.
-2. `sha256sum -c SHA256SUMS`
+2. `sha256sum -c --ignore-missing SHA256SUMS` (`SHA256SUMS` also lists the optional test archives; `--ignore-missing` checks only the files you downloaded. On macOS use `shasum -a 256 -c` on the files you have.)
 3. `gunzip -c airgap-images-amd64.tar.gz | docker load`
    (or mirror the `ghcr.io/abralock/*` images into the internal registry and set `IMAGE_REGISTRY` in `.env`)
 4. `tar xzf deploy-bundle.tar.gz && cp .env.example .env`, then set **every** password and
@@ -267,7 +269,8 @@ use the `docker compose exec ...` command shown in the `Makefile`.
 
 The production download `airgap-images-amd64.tar.gz` holds only the four production images. The corporate network
 already runs DefectDojo and Airflow, so production never needs their images. For a **test machine** the release also
-has `airgap-defectdojo-amd64.tar.gz` (the two hardened DefectDojo images); the Airflow image is not shipped. The deploy
+has `airgap-defectdojo-amd64.tar.gz` (the two hardened DefectDojo images) and `airgap-airflow-amd64.tar.gz` (the hardened
+Airflow 3.4.1 image). The deploy
 bundle contains `airflow/dags/` (with its `.airflowignore`), `defectdojo/seed.py`, the tests and the two test compose
 files (`docker-compose.defectdojo.yml`, `docker-compose.airflow.yml`) (§ DefectDojo sync, "Inside the air gap").
 
@@ -426,13 +429,13 @@ and a single server (a cluster needs `ON CLUSTER`/Replicated DDL and a redesigne
 ```bash
 make up migrate defectdojo-up defectdojo-check-worker defectdojo-seed sync-full rbac verify
 make sync        # incremental sync, after changing something in DefectDojo
-make airflow-demo   # optional: the real DAGs in Airflow 2.10 (UI port AIRFLOW_PORT, default 8082)
+make airflow-demo   # optional: the real DAGs in the hardened Airflow 3.4.1 (UI port AIRFLOW_PORT, default 8082)
 ```
 
 `make defectdojo-check-worker` pings the Celery worker (`celery --app=dojo inspect ping`) and fails if none answers: the import API creates findings in the request, so only this proves the worker runs on the upgraded libraries. `make defectdojo-up` starts the services (a second time if the first start fails: Docker can race while several
 containers populate the new shared media volume, `failed to mkdir ... file exists`), then waits for the `dd-initializer` container to exit 0, then for the API (up to 900 s; the
 first start takes several minutes). The DefectDojo images are **amd64-only**: slow under emulation on Apple
-Silicon. `make airflow-demo` waits for `/health` (up to 300 s). `defectdojo-seed` creates 13 Product Types
+Silicon. `make airflow-demo` waits up to 300 s (`AIRFLOW_WAIT`) for the health body (see "The Airflow sandbox" below). `defectdojo-seed` creates 13 Product Types
 (`legacy-tools` deliberately unmapped), ~2,000 findings and the users `dd_sync` (global Reader), `payments_manager`
 (Writer on gateway/billing/fraud) and `retail_manager` (Writer on storefront/loyalty). DefectDojo UI port is
 `DD_PORT` (default **8080**; if busy, set `DD_PORT=8081` **and** `DD_PUBLIC_URL=http://localhost:8081` in `.env`,
@@ -441,36 +444,43 @@ in-network address). After `make reset`, if `make airflow-demo` complains about 
 stopped airflow container.
 
 **Inside the air gap, option A: the whole test setup on one test machine (recommended).** Load the hardened
-DefectDojo images from the release and run exactly the local demo. Only the Airflow image has to come from the
-internal registry (the corporate network already runs Airflow 2.10 and it is not shipped):
+DefectDojo and Airflow images from the release and run exactly the local demo. No internal registry is needed:
 
 ```bash
-sha256sum -c SHA256SUMS                          # includes airgap-defectdojo-amd64.tar.gz
+sha256sum -c --ignore-missing SHA256SUMS         # checks only the files you downloaded (shasum -a 256 -c on macOS)
 gunzip -c airgap-images-amd64.tar.gz | docker load
 gunzip -c airgap-defectdojo-amd64.tar.gz | docker load   # repo-scan-defectdojo, repo-scan-defectdojo-nginx
-# .env (registry path is an example; use the internal one). DD_DJANGO_IMAGE / DD_NGINX_IMAGE stay unset.
-AIRFLOW_IMAGE=registry.corp.example/apache/airflow:2.10.5
-```
-
-```bash
-docker login registry.corp.example        # if the registry needs it (Airflow image)
+gunzip -c airgap-airflow-amd64.tar.gz | docker load      # repo-scan-airflow (hardened Airflow 3.4.1)
+# .env: IMAGE_TAG = the release whose tarballs you loaded. DD_DJANGO_IMAGE, DD_NGINX_IMAGE and AIRFLOW_IMAGE stay unset.
 make up defectdojo-up defectdojo-seed sync-full rbac verify
 make airflow-demo                          # optional: the real DAGs
 ```
 
-If `IMAGE_REGISTRY` / `IMAGE_TAG` point somewhere else, the DefectDojo images are pulled from there; the tags in the
-tarball must match `IMAGE_TAG`. **Alternative:** use the internal registry's copies of DefectDojo instead of the
+If `IMAGE_REGISTRY` / `IMAGE_TAG` point somewhere else, the images are pulled from there; the tags in the tarballs
+must match `IMAGE_TAG`. Compose uses `IMAGE_REGISTRY` / `IMAGE_TAG` from `.env` for `airflow-demo`; the Makefile
+targets `scan-airflow`, `dag-check` and `save-airflow` use the Makefile's `REGISTRY` / `TAG`, which read the same `.env`
+lines. If `AIRFLOW_IMAGE` points at an image that cannot be pulled, compose tries to **build** `docker/airflow` under that
+name (offline the build fails): check the override's name and registry.
+
+**Upgrading a test machine from a release before the Airflow image:** an `.env` copied from r4/r5's `.env.example`
+has `AIRFLOW_IMAGE=apache/airflow:2.10.5` (or an internal copy of it). That line silently keeps Airflow 2.10 and
+the hardened image is never used: delete it, and set `IMAGE_TAG` to the release whose tarballs you loaded.
+
+**Alternative:** use the internal registry's copies of DefectDojo instead of the
 hardened images by setting `DD_DJANGO_IMAGE=registry.corp.example/defectdojo/defectdojo-django:2.40.3` and
 `DD_NGINX_IMAGE=registry.corp.example/defectdojo/defectdojo-nginx:2.40.3`. They must be the official
 `defectdojo/defectdojo-django` and `defectdojo/defectdojo-nginx` 2.40.x images or built `FROM` them (the compose file
-calls their `/wait-for-it.sh` and `/entrypoint-*.sh` scripts), amd64. The Airflow image must be based on the official
-`apache/airflow` 2.10 image (its entrypoint creates the `admin` user, and the compose file runs `standalone`).
+calls their `/wait-for-it.sh` and `/entrypoint-*.sh` scripts), amd64. Likewise `AIRFLOW_IMAGE` may name another
+Airflow image, e.g. your corporate 2.10 or 3.x, which must be based on the official `apache/airflow` image (the
+compose file relies on its entrypoint and runs `airflow standalone`).
 Nothing else is pulled: DefectDojo's database and broker use `repo-scan-postgres` and `repo-scan-valkey` from the
 air-gap tarball. DefectDojo (`DD_PORT`) and Airflow (`AIRFLOW_PORT`) listen on
 `127.0.0.1` only: open them in a browser on the test machine itself, or through an SSH tunnel
 (`ssh -L 8080:localhost:8080 -L 8088:localhost:8088 <test-machine>`), so that `DD_PUBLIC_URL=http://localhost:8080`
 works for the dashboard links. `make test-unit`, `make test-integration` and `make scan` need extra
 images (`python:3.8-slim-bookworm`, `python:3.12-slim`, `aquasec/trivy`) that are not in the bundle.
+Running the whole sandbox (Superset stack, DefectDojo and Airflow together) needs Docker memory headroom: an 8 GB
+Docker VM ran out with two stacks running at once.
 
 **Inside the air gap, option B: a test instance of the corporate DefectDojo.** Point `.env` (`DD_API_URL`,
 `DD_PUBLIC_URL`, `DD_ADMIN_USER/PASSWORD`, `DD_SYNC_PASSWORD`, `DD_DEMO_USER_PASSWORD`) at it, then load the mock
@@ -489,6 +499,52 @@ make sync-full
 against the production DefectDojo. Never run `make test-integration` against the corporate (test or production)
 DefectDojo either: `tests/integration/test_e2e_sync.py` deletes Products and removes the sync user's global role.
 The DefectDojo-mutating test modules refuse to start unless the host in `DD_API_URL` is `defectdojo-nginx`.
+
+### The Airflow sandbox (`make airflow-demo`)
+
+Test only. It runs `airflow standalone` in the hardened Airflow 3.4.1 image with `airflow/dags` mounted read-only and
+the connections `defectdojo_api`, `clickhouse_scans` and the Variable `defectdojo_public_url` preset from `.env`.
+
+- **Sign-in:** `admin` / `AIRFLOW_ADMIN_PASSWORD` (default `admin`) on http://localhost:`AIRFLOW_PORT` (default 8082).
+  Airflow 3 uses the simple auth manager here; the compose command rewrites its password file from
+  `AIRFLOW_ADMIN_PASSWORD` at every start (otherwise Airflow generates a random password). With an Airflow 2.10
+  `AIRFLOW_IMAGE` the entrypoint creates the FAB user `admin` instead.
+- **Health wait:** Airflow 3 answers `/api/v2/monitor/health` with HTTP 200 even while the scheduler is down, so
+  `make airflow-demo` reads the body and waits until `metadatabase` and `scheduler` are both `"status":"healthy"`
+  (up to `AIRFLOW_WAIT`, default 300 s). On a 404 (Airflow 2.10 has no `/api/v2`) it falls back to `/health`.
+  "Up" does not mean the DAGs are parsed yet: the dag processor parses them shortly afterwards, so the DAGs may take a
+  moment to appear in the UI.
+- **Connection type:** the slim image has no HTTP provider. Creating a connection with `--conn-type http` stores it as
+  `generic` with a warning. The DAG works either way: it reads host, login, password and extra only. In the corporate
+  Airflow, either install `apache-airflow-providers-http` there if you want the `http` type, or use `generic`.
+- **Run a task by hand:** `docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow exec airflow airflow dags test defectdojo_sync_incremental`.
+  CI runs this on 3.4.1 (job `build-scan-test`, after `sync-full`).
+
+### Moving the corporate Airflow from 2.10 to 3
+
+The DAG file `airflow/dags/defectdojo_clickhouse_sync.py` runs on both 3.4.1 and 2.10.5: it imports from `airflow.sdk`
+and falls back to the 2.10 modules, and passes the Variable default positionally (the keyword differs between the
+versions). `dd_sync/` is unchanged and plain Python.
+
+What stays the same: the connections `defectdojo_api` and `clickhouse_scans` and the Variable `defectdojo_public_url`
+keep their names and fields. Connections stored in the Airflow metadata DB (not only environment variables) were tested
+on 3.4.1. Copy `airflow/dags/` into the new DAG folder, including `.airflowignore`.
+
+What changes: the login. The sandbox uses Airflow 3's simple auth manager; the corporate setup is your choice (for
+example the FAB auth manager provider with LDAP). Airflow 3 tasks cannot read the metadata DB directly: the DAG already
+fetches connections and the Variable through the Task SDK.
+
+Test on the sandbox first, with your own image:
+
+```bash
+make dag-check AIRFLOW_IMAGE=<their 3.x image>     # parses airflow/dags in that image, fails on warnings from our DAGs
+# set AIRFLOW_IMAGE=<their 3.x image> in .env, then:
+make airflow-demo
+docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow exec airflow airflow dags test defectdojo_sync_incremental
+```
+
+CI parse-checks the DAGs on both `ghcr.io/abralock/repo-scan-airflow` (3.4.1) and `apache/airflow:2.10.5`, and runs
+the incremental task on 3.4.1 only.
 
 ### LDAP / Active Directory login (map AD groups to roles)
 
@@ -555,7 +611,7 @@ Demo users exist only for testing. In production, run `setup_rbac.py --no-demo-u
 
 | Variable | Meaning |
 |---|---|
-| `IMAGE_REGISTRY`, `IMAGE_TAG` | where to pull the four images (and the two test DefectDojo images) from (change to your internal mirror) |
+| `IMAGE_REGISTRY`, `IMAGE_TAG` | where to pull the four images (and the test images: two DefectDojo, `repo-scan-airflow`) from (change to your internal mirror) |
 | `DD_DJANGO_IMAGE`, `DD_NGINX_IMAGE` | test DefectDojo only. **Leave empty**: the defaults are `${IMAGE_REGISTRY}/repo-scan-defectdojo:${IMAGE_TAG}` and `.../repo-scan-defectdojo-nginx:${IMAGE_TAG}`. Set them only to use other copies (internal registry). A value left over in `.env` silently overrides the hardened images |
 | `SUPERSET_SECRET_KEY` | **must** be a long random secret; never reuse the example |
 | `SUPERSET_ADMIN_USER/PASSWORD/EMAIL` | initial admin |
@@ -574,7 +630,7 @@ Demo users exist only for testing. In production, run `setup_rbac.py --no-demo-u
 | `DD_SYNC_GUARD_RATIO` | deletion guard threshold, default `0.8`, must be in (0, 1] (0 would disable the guard: the sync refuses to start); read by the CLI / `make sync-full`; the Airflow DAGs read `guard_ratio` from the `defectdojo_api` connection extra instead; not in `.env.example` |
 | `DD_DJANGO_IMAGE`, `DD_NGINX_IMAGE` | DefectDojo images of the test compose file (default `defectdojo/defectdojo-*:2.40.3` from Docker Hub; inside the air gap the internal registry's copies) |
 | `DD_PORT`, `DD_DB_PASSWORD`, `DD_SECRET_KEY`, `DD_CREDENTIAL_AES_256_KEY`, `DD_ADMIN_USER/PASSWORD`, `DD_DEMO_USER_PASSWORD` | test-only DefectDojo (`docker-compose.defectdojo.yml`, `seed.py`); not used in production |
-| `AIRFLOW_IMAGE`, `AIRFLOW_PORT`, `AIRFLOW_ADMIN_PASSWORD` | test-only Airflow (`docker-compose.airflow.yml`; `AIRFLOW_IMAGE` also for `make dag-check`, default `apache/airflow:2.10.5`) |
+| `AIRFLOW_IMAGE`, `AIRFLOW_PORT`, `AIRFLOW_ADMIN_PASSWORD` | test-only Airflow (`docker-compose.airflow.yml`). `AIRFLOW_IMAGE` is empty by default: the sandbox then runs `${IMAGE_REGISTRY}/repo-scan-airflow:${IMAGE_TAG}`; set it only to test another image (e.g. `apache/airflow:2.10.5`). Also read by `make dag-check`. An old `AIRFLOW_IMAGE=apache/airflow:2.10.5` line keeps Airflow 2.10: remove it |
 | `DEMO_USER_PASSWORD` | password for demo users (testing only) |
 | `TALISMAN_ENABLED` | `true` to enable Superset's CSP headers (recommended behind HTTPS) |
 
@@ -646,13 +702,14 @@ memory (several GiB) for installs with millions of findings. Superset's result c
 `make scan` runs Trivy (via its container) against the four production images (`scan-images`), then a
 repository scan (`scan-repo`), then the two test-only DefectDojo images (`scan-defectdojo`) **only if both are present locally**; otherwise it prints
 `skipped: test-only DefectDojo images not loaded (scan them with make scan-defectdojo)` and continues (a production host that loaded only
-`airgap-images-amd64.tar.gz` has no DefectDojo images). `make scan-defectdojo` called explicitly fails when an image is missing. `scan-repo` checks the repository for secrets and misconfigurations. Offline, Trivy needs a
+`airgap-images-amd64.tar.gz` has no DefectDojo images), then the test-only Airflow image (`scan-airflow`) **only if it is loaded locally**
+(otherwise it prints `skipped: test-only Airflow image not loaded (scan it with make scan-airflow)`). Explicit `make scan-defectdojo` / `make scan-airflow` fail when an image is missing. `scan-repo` checks the repository for secrets and misconfigurations. Offline, Trivy needs a
 vulnerability DB mirrored into the network (`--skip-db-update` with a pre-loaded
 cache, or an internal OCI mirror of `ghcr.io/aquasecurity/trivy-db`).
 
 CI gates every build on: `trivy image --ignore-unfixed --severity HIGH,CRITICAL --exit-code 1`. The two DefectDojo
-images are gated in their own CI job (`defectdojo-images`), so a CVE published later in DefectDojo's base fails only
-that job, not the main one.
+images are gated in their own CI job (`defectdojo-images`), and the Airflow image in `airflow-image`, so a CVE published
+later in a third-party base fails only that job, not the main one.
 
 ### DefectDojo images (`repo-scan-defectdojo`, `repo-scan-defectdojo-nginx`)
 
@@ -720,6 +777,41 @@ fails the job; ids that now pass are only reported). It runs on pull requests th
 5. The release matrix is fail-fast and includes both DefectDojo images: a fixable CVE in either blocks the **whole**
    release (including the four production images) until the pins are updated (§9).
 
+### Airflow image (`repo-scan-airflow`)
+
+Test-only image of the sandbox, built `FROM apache/airflow:slim-${AIRFLOW_VERSION}-python3.13`
+(`ARG AIRFLOW_VERSION=3.4.1` in `docker/airflow/Dockerfile`; `python3.13` is what `slim-3.4.1` points to). amd64 and
+arm64. Same gate as the others (Trivy 0.77.0, `--ignore-unfixed`, no `.trivyignore`, no allowlists; `make scan-airflow`,
+CI job `airflow-image`). The runtime user stays uid 50000 (`airflow`), as upstream; `WORKDIR`, `ENTRYPOINT` and `CMD`
+are unchanged.
+
+- **The one finding of the stock image** is `setuptools 70.3.0` (CVE-2025-47273, fixed in 78.1.1). setuptools is not
+  installed: Trivy reads it from the `pkg_resources` that pip vendors (`pip/_vendor/bom.cdx.json`). The CVE is in
+  `setuptools.package_index`, which pip's vendored copy does not contain, so it is a version-match finding. Pinning
+  setuptools does not clear it (tested: the finding stayed).
+- **Fix:** the Dockerfile removes the vendored `pkg_resources` of the airflow user's pip (user site, `/home/airflow/.local`) and drops its entries from `bom.cdx.json`
+  and `vendor.txt`, each step with an assert (another pip layout fails the build instead of skipping the patch), and
+  purges the Debian package `python3-pip`, which carries the same copy (the build checks that only that package is
+  removed). pip works normally afterwards (`pip check`, `pip list` run in the build). It breaks only if
+  `_PIP_USE_IMPORTLIB_METADATA=0` is set in the environment.
+- **What stays:** `/usr/share/python-wheels/pip-26.3.1-py3-none-any.whl` (package `python3-pip-whl`, required by
+  python3.13, so it cannot be removed) still holds a copy of `pkg_resources`. No Python in the image imports it, and
+  Trivy 0.77 does not report it (the file belongs to an OS package, and Trivy's Python analyzers do not open `.whl`
+  archives). A scanner that fingerprints files inside
+  archives could flag it.
+- **`docker/airflow/requirements-security.txt`** has only the `# reviewed-for: 3.4.1` header and no pins: nothing needed
+  upgrading. The build fails unless that value equals `AIRFLOW_VERSION` and `airflow.__version__`. If pins are added,
+  they are installed with `--no-deps`, then `pip check` runs.
+- **Bump procedure:** change `AIRFLOW_VERSION` (and the `python3.13` part if the new `slim-<version>` uses another
+  Python), rescan the stock upstream image, review any finding and the pip workaround, set `reviewed-for` to the new
+  version, rebuild, `make scan-airflow` (0 fixable), `make dag-check`, and run `make airflow-demo` plus
+  `airflow dags test defectdojo_sync_incremental`.
+- The release matrix builds this image too; the production tarball `airgap-images-amd64.tar.gz` keeps exactly its
+  four images. The Airflow image ships in `airgap-airflow-amd64.tar.gz`.
+- The release matrix is fail-fast: a new fixable CVE in `repo-scan-airflow` fails the **whole** release (no bundle is
+  attached; images whose matrix jobs already finished may already be pushed, including `:latest`) and the
+  `airflow-image` CI job fails. Fix it by rebuilding on a newer base / raising pins (§9).
+
 ### When you change dependencies or versions
 
 1. Edit `requirements-security.txt` or a Dockerfile.
@@ -748,11 +840,16 @@ fails the job; ids that now pass are only reported). It runs on pull requests th
 | Full sync fails with `GuardError` (CLI exit 2); "no tombstones written" | DefectDojo returned < `DD_SYNC_GUARD_RATIO` (80%) of the live findings: usually the sync user lost global Reader or DefectDojo had an outage. Nothing was removed. Fix the cause and rerun; if the drop is real (mass deletion), override it for one run with `docker compose run --rm -e DD_SYNC_GUARD_RATIO=0.5 dd-sync full` (`DD_SYNC_GUARD_RATIO=0.5 make sync-full` does NOT work: compose passes only `.env` and `-e`, not your shell; the DAG reads `guard_ratio` from the `defectdojo_api` connection extra, default 0.8). The ratio must be in (0, 1] |
 | WARNING `the DefectDojo sync user has no global role; findings in products it cannot see are never tombstoned` | the sync user has no **directly granted** global role (a group role does not count). Grant global **Reader** to the user in DefectDojo |
 | WARNING `N findings in products not visible to the sync user were not tombstoned — check the sync user has global Reader` | same cause: deleted Products (and Products outside the user's Product Types) look like 404 to such a user, so their findings stay on the dashboard until fixed |
+| `make airflow-demo` prints "not ready yet" with HTTP 200 | the API answers but the scheduler or metadatabase is not `healthy` yet: the wait reads the health body on purpose. Give it time (`AIRFLOW_WAIT`, default 300 s) or read the logs it prints on timeout |
+| Sandbox Airflow is still 2.10 although the hardened image was loaded | an old `.env` sets `AIRFLOW_IMAGE=apache/airflow:2.10.5`; delete the line (§5 "Inside the air gap") |
+| `make airflow-demo` tries to build `docker/airflow` or fails to pull | `AIRFLOW_IMAGE` (or `IMAGE_REGISTRY` / `IMAGE_TAG`) names an image that is neither local nor pullable; compose then builds `docker/airflow` under that name, which fails offline. Load `airgap-airflow-amd64.tar.gz` or fix the name |
+| Airflow warns that connection type `http` is unknown / stored as `generic` | the slim image has no HTTP provider; harmless for the DAG (§5 "The Airflow sandbox") |
 | Dashboard link opens the wrong host or an unreachable one | `DD_PUBLIC_URL` / Airflow Variable `defectdojo_public_url` is wrong. Fix it and run a full sync: `finding_url` is rebuilt only for rows the sync writes, and a full run writes all of them |
 | DefectDojo shows 403 "you don't have permission" after clicking a link | the manager's DefectDojo account has no role on that Product Type (Writer is needed to mark false positive). DefectDojo permissions are separate from Superset's: align them |
 | "Findings to review" shows `Unknown expression identifier` | Superset 6.1 raw-mode tables do not expand calculated columns on ClickHouse (it rewrites `` `col` `` to `"col"`); the chart is built in **aggregate** mode by `setup_rbac.py`. Rerun `make rbac` |
 | DefectDojo image build fails with `requirements-security.txt was reviewed for X, image is Y` | `DEFECTDOJO_VERSION` (or the base image) changed without reviewing the pins. Follow "Bumping the DefectDojo version" in §8, then set the `# reviewed-for:` line. Do not just edit the line |
 | CI job `defectdojo-images` (or the release) fails with a fixable HIGH/CRITICAL in `repo-scan-defectdojo` / `-nginx` | a CVE published after the last build. Run `make build scan-defectdojo` to see it, raise the pin in `docker/defectdojo/requirements-security.txt` (nginx/Debian packages are fixed by rebuilding; a local rebuild needs `docker build --pull --no-cache`, otherwise the cached apt/apk upgrade layers keep the old packages), rerun the three test sets (§8 "Bumping the DefectDojo version", step 3). The release matrix is fail-fast: until fixed, the release fails and no bundle is attached; images whose matrix jobs already finished may already be pushed (including `:latest`), not only DefectDojo ones. Only the `defectdojo-images` job fails in CI; the main job does not scan these images |
+| CI job `airflow-image` (or the release) fails with a fixable HIGH/CRITICAL in `repo-scan-airflow` | a CVE published after the last build. Run `make build scan-airflow` to see it, rebuild on a newer `apache/airflow:slim-<version>` base (`docker build --pull --no-cache`) or add pins to `docker/airflow/requirements-security.txt` (§8 "Airflow image"). The release matrix is fail-fast: until fixed, the release fails and no bundle is attached; images whose matrix jobs already finished may already be pushed (including `:latest`). Only the `airflow-image` job fails in CI |
 | Test DefectDojo runs unhardened images (Docker Hub names in `docker compose ... config`) | `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` set in an old `.env` (copied from v6.1.0-r4). Delete or comment them (§5 upgrade note) |
 | ClickHouse init did not run | init scripts run only on an **empty** data volume; `make reset` (destroys data) or apply the SQL manually |
 | `ACCESS_DENIED` writing from Superset | expected: `superset_ro` is read-only |

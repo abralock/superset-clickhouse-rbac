@@ -1,8 +1,11 @@
-"""DefectDojo -> ClickHouse sync DAGs (Airflow 2.10). Thin wrappers over dd_sync."""
+"""DefectDojo -> ClickHouse sync DAGs (Airflow 3.4 and 2.10). Thin wrappers over dd_sync."""
 import dataclasses
 from datetime import datetime, timezone
 
-from airflow.decorators import dag, task
+try:  # Airflow 3: the Task SDK (airflow.decorators is deprecated there)
+    from airflow.sdk import dag, task
+except ImportError:  # Airflow 2.10 has no airflow.sdk
+    from airflow.decorators import dag, task
 
 from dd_sync.clients import build_clients
 from dd_sync.config import Settings, settings_from_conn_values
@@ -11,15 +14,19 @@ from dd_sync.sync import run_full, run_incremental
 
 def settings_from_airflow() -> Settings:
     # Imported/called inside the task only, so DagBag parsing needs no connections.
-    from airflow.hooks.base import BaseHook
-    from airflow.models import Variable
+    try:  # Airflow 3: tasks have no metadata DB access; the Task SDK fetches through the API server
+        from airflow.sdk import BaseHook, Variable
+    except ImportError:  # Airflow 2.10
+        from airflow.hooks.base import BaseHook
+        from airflow.models import Variable
 
     dd = BaseHook.get_connection("defectdojo_api")
     ch = BaseHook.get_connection("clickhouse_scans")
     return settings_from_conn_values(
         dd.host, dd.schema, dd.port, dd.login, dd.password, dd.extra_dejson,
         ch.host, ch.schema, ch.port, ch.login, ch.password, ch.extra_dejson,
-        Variable.get("defectdojo_public_url", default_var=None),
+        # Default passed positionally: the keyword is `default` in Airflow 3, `default_var` in 2.10.
+        Variable.get("defectdojo_public_url", None),
     )
 
 
