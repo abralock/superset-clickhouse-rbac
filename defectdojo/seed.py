@@ -248,7 +248,7 @@ def seed(api: Api, prefix: str, total: int) -> str:
                        {"user": u["id"], "product_type": suite_ids[prefix + suite]},
                        {"role": roles[role]})
 
-    findings = sum(api.get("findings/", test=tid, limit=1)["count"] for tid, _, _, _ in tests)
+    findings = sum(api.get("findings/", test=tid, limit=1)["count"] for tid, _, _ in tests)
     return ("seeded product_types=%d products=%d engagements=%d tests=%d findings=%d "
             "(created %d) users=%d" % (len(suite_ids), n_products, n_engagements, len(tests),
                                        findings, created, len(USERS)))
