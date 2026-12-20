@@ -408,6 +408,56 @@ pick it up; the next full sync (daily) rewrites every row. The finding API does 
 DefectDojo. The demo seed names every repo `gitlab:<repo>` or `azure:<repo>`, fixed per repo, and renames
 Engagements seeded by an older version in place.
 
+**Import from a pipeline.** The import API is unchanged; only `engagement_name` carries the prefix. Use
+`reimport-scan` for pipelines that run on every build (it updates the same Test and closes findings that are gone;
+`import-scan` adds a new Test each run). `auto_create_context=true` creates the Product Type, Product and Engagement
+on the first run. `product_type_name` must equal a `product_suite` in `security.product_suites` (otherwise only
+`Admin`/`Sec_Leadership` see the findings). `source_code_management_uri` is stored only when the Engagement is
+created; later imports do not change it. Fields checked against DefectDojo 2.40.3
+(`dojo/api_v2/serializers.py`, `dojo/importers/auto_create_context.py`).
+
+GitLab CI (`CI_PROJECT_NAME`, `CI_PROJECT_URL` are GitLab's predefined variables; for the path form use
+`gitlab:$CI_PROJECT_PATH`):
+
+```yaml
+defectdojo-upload:
+  script:
+    - >
+      curl -sSf -X POST "$DD_URL/api/v2/reimport-scan/"
+      -H "Authorization: Token $DD_API_TOKEN"
+      -F scan_type="Trivy Scan"
+      -F file=@trivy.json
+      -F product_type_name="gateway"
+      -F product_name="payments-api"
+      -F engagement_name="gitlab:$CI_PROJECT_NAME"
+      -F source_code_management_uri="$CI_PROJECT_URL"
+      -F auto_create_context=true
+```
+
+Azure DevOps Pipelines (`Build.Repository.Name`, `Build.Repository.Uri` are predefined; `DD_URL` and the secret
+`DD_API_TOKEN` are pipeline variables):
+
+```yaml
+- script: |
+    curl -sSf -X POST "$(DD_URL)/api/v2/reimport-scan/" \
+      -H "Authorization: Token $(DD_API_TOKEN)" \
+      -F scan_type="Trivy Scan" \
+      -F file=@trivy.json \
+      -F product_type_name="gateway" \
+      -F product_name="payments-api" \
+      -F engagement_name="azure:$(Build.Repository.Name)" \
+      -F source_code_management_uri="$(Build.Repository.Uri)" \
+      -F auto_create_context=true
+```
+
+- **Keep the name identical on every run.** DefectDojo finds the Engagement by its exact name (case-sensitive):
+  `GitLab:payments-api` and `gitlab:payments-api` are two Engagements (both get `source = gitlab`), and a typo such as
+  `gitlb:payments-api` creates a new Engagement with an empty source.
+- **Existing repos: rename first, then change the pipeline.** Rename the Engagement in DefectDojo (Edit Engagement →
+  Name, or `PATCH /api/v2/engagements/<id>/` with `{"name": "gitlab:payments-api"}`), then set the pipeline's
+  `engagement_name` to the same value, then run a full sync. Changing the pipeline first makes the next run create a
+  second, empty Engagement next to the old one.
+
 **Behaviour (from the code, `airflow/dags/dd_sync/sync.py`):**
 
 | Run | Schedule | What it does |
