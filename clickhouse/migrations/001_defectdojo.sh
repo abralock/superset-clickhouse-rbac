@@ -1,6 +1,7 @@
 #!/bin/bash
-# Idempotent. Creates security.defectdojo_findings, the dd_sync user and the
-# security.repo_scan_results view; renames a legacy repo_scan_results TABLE.
+# Idempotent. Creates security.defectdojo_findings (and adds columns added later),
+# the dd_sync user and the security.repo_scan_results view; renames a legacy
+# repo_scan_results TABLE.
 # Called by initdb/01_schema.sh on a fresh volume and by `make migrate`.
 set -euo pipefail
 
@@ -41,6 +42,7 @@ CREATE TABLE IF NOT EXISTS security.defectdojo_findings
     product_id          UInt64,
     product             LowCardinality(String),
     repo                String,
+    source              LowCardinality(String) DEFAULT '',
     defect_type         LowCardinality(String),
     title               String,
     severity            LowCardinality(String),
@@ -68,6 +70,12 @@ CREATE TABLE IF NOT EXISTS security.defectdojo_findings
 ENGINE = ReplacingMergeTree(synced_at, is_deleted)
 ORDER BY finding_id;
 
+-- Added after the first DefectDojo release: source system of the repo (from the
+-- finding's scm:<name> tag). Existing rows read '' until the sync rewrites them
+-- (the next full sync rewrites all). Must run before the view below uses it.
+ALTER TABLE security.defectdojo_findings
+    ADD COLUMN IF NOT EXISTS source LowCardinality(String) DEFAULT '' AFTER repo;
+
 -- Latest version of each finding, tombstones dropped. GROUP BY + argMax, never
 -- FINAL: an outer RLS filter on division can then only apply after grouping.
 CREATE OR REPLACE VIEW security.repo_scan_results AS
@@ -78,6 +86,7 @@ SELECT
     argMax(product_id, synced_at)         AS product_id,
     argMax(product, synced_at)            AS product,
     argMax(repo, synced_at)               AS repo,
+    argMax(source, synced_at)             AS source,
     argMax(defect_type, synced_at)        AS defect_type,
     argMax(title, synced_at)              AS title,
     argMax(severity, synced_at)           AS severity,

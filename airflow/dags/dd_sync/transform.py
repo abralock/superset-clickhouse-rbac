@@ -40,6 +40,24 @@ def derive_status(f: dict) -> str:
     return "inactive"
 
 
+SCM_TAG_PREFIX = "scm:"
+
+
+def scm_source(tags) -> str:
+    """Source system of the repo, from the finding's `scm:<name>` tag(s).
+
+    The import sets the tag on every finding (`tags=scm:gitlab` with
+    `apply_tags_to_findings=true`). Lower-cased; no tag gives ''; several different
+    scm tags are all kept, sorted and comma-joined, so a conflict stays visible.
+    """
+    names = set()
+    for tag in tags or ():
+        text = str(tag).strip().lower()
+        if text.startswith(SCM_TAG_PREFIX) and text[len(SCM_TAG_PREFIX):].strip():
+            names.add(text[len(SCM_TAG_PREFIX):].strip())
+    return ",".join(sorted(names))
+
+
 def to_row(f: dict, division_map: Dict[str, str], public_url: str, synced_at: datetime) -> dict:
     test = f["related_fields"]["test"]
     engagement = test["engagement"]
@@ -54,6 +72,7 @@ def to_row(f: dict, division_map: Dict[str, str], public_url: str, synced_at: da
         "product_id": int(product["id"]),
         "product": product["name"],
         "repo": engagement["name"],
+        "source": scm_source(f.get("tags")),
         "defect_type": test["test_type"]["name"],
         "title": f.get("title") or "",
         "severity": (f.get("severity") or "").lower(),

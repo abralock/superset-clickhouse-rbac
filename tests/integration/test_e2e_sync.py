@@ -233,6 +233,38 @@ def test_deleted_finding_tombstoned(dd, ptypes):
             run_sync("full")
 
 
+def test_seeded_repos_have_one_source():
+    """The seed tags every finding scm:gitlab or scm:azure-devops, fixed per repo."""
+    rows = ch_query("SELECT repo, groupUniqArray(source) AS s FROM %s GROUP BY repo" % VIEW)
+    assert rows
+    bad = [r for r in rows if len(r["s"]) != 1 or r["s"][0] not in ("gitlab", "azure-devops")]
+    assert not bad, bad[:5]
+    assert {r["s"][0] for r in rows} == {"gitlab", "azure-devops"}
+
+
+def test_source_follows_scm_tag(dd, ptypes, ds_id):
+    fid = throwaway_finding(dd, ptypes)
+    try:
+        dd.patch("findings/%d/" % fid, {"tags": ["scm:gitlab", "e2e"]})
+        run_sync("incremental")
+        assert ch_query("SELECT source FROM %s WHERE finding_id=%d" % (VIEW, fid)) == \
+            [{"source": "gitlab"}]
+
+        # A tag change does not move last_status_update: the full sync rewrites every row.
+        dd.patch("findings/%d/" % fid, {"tags": ["scm:azure-devops"]})
+        run_sync("full")
+        assert ch_query("SELECT source FROM %s WHERE finding_id=%d" % (VIEW, fid)) == \
+            [{"source": "azure-devops"}]
+
+        # Superset exposes the column, under RLS, to a division user.
+        by_id = [{"col": "finding_id", "op": "==", "val": fid}]
+        rows = superset_query("payments_manager", ds_id, ["source"], filters=by_id)
+        assert [r["source"] for r in rows] == ["azure-devops"], rows
+    finally:
+        delete_finding(dd, fid)
+        run_sync("full")
+
+
 def global_roles(dd, uid):
     # Filtered client-side too: a server that ignored `user=` must not make us touch others.
     return [g for g in dd.list("global_roles/", user=uid) if g["user"] == uid]

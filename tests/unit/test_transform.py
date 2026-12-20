@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pytest
 
 from dd_sync.config import Settings
-from dd_sync.transform import derive_status, parse_ts, to_row, tombstone_row
+from dd_sync.transform import derive_status, parse_ts, scm_source, to_row, tombstone_row
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "..", "fixtures", "finding_open.json")
 SYNCED = datetime(2026, 12, 11, 5, 30, 12, 345678, tzinfo=timezone.utc)
@@ -66,12 +66,35 @@ def test_to_row_maps_hierarchy():
     assert r["synced_at"] == "2026-12-11 05:30:12.345"
     assert set(r) == {
         "finding_id", "division", "product_suite", "product_id", "product", "repo",
-        "defect_type", "title", "severity", "status", "active", "verified", "false_p",
+        "source", "defect_type", "title", "severity", "status", "active", "verified", "false_p",
         "is_mitigated", "risk_accepted", "out_of_scope", "cwe", "vulnerability_ids",
         "component_name", "component_version", "file_path", "line", "found_at",
         "created_at", "last_status_update", "mitigated_at", "finding_url", "synced_at",
         "is_deleted",
     }
+
+
+@pytest.mark.parametrize(
+    "tags,expected",
+    [
+        (None, ""),
+        ([], ""),
+        (["scm:gitlab"], "gitlab"),
+        (["team-a", "scm:azure-devops", "prod"], "azure-devops"),
+        (["SCM:GitLab "], "gitlab"),
+        (["scm:"], ""),
+        (["scmgitlab", "source:gitlab"], ""),
+        (["scm:gitlab", "scm:gitlab"], "gitlab"),
+        (["scm:gitlab", "scm:azure-devops"], "azure-devops,gitlab"),
+    ],
+)
+def test_scm_source(tags, expected):
+    assert scm_source(tags) == expected
+
+
+def test_to_row_source_from_tags():
+    assert row()["source"] == ""
+    assert row(finding(tags=["scm:gitlab", "pci"]))["source"] == "gitlab"
 
 
 def test_duplicate_becomes_tombstone_row():

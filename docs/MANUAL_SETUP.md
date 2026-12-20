@@ -331,7 +331,7 @@ see AGENTS.md §9.
    numbers keep `status = 'open'`.
 5. **Findings table.** New chart, type **Table**, dataset `repo_scan_results`, filter `status` = `open`.
    - **Query mode: Aggregate**, **Dimensions** (in this order): `finding_link`, `severity`, `title`,
-     `product_suite`, `product`, `repo`, `defect_type`, `found_at`; add the metric `COUNT(*)` if the editor
+     `product_suite`, `product`, `repo`, `source`, `defect_type`, `found_at`; add the metric `COUNT(*)` if the editor
      requires one. Sort by `severity_rank`, then `found_at` (ascending).
    - **Customize** tab: tick **Render columns in HTML format** (on by default). Without it the link shows as
      raw text. The cell HTML is sanitised: `<a href target title>` stays, scripts and event handlers are removed.
@@ -340,13 +340,15 @@ see AGENTS.md §9.
      mode groups by every column; one row per finding remains because `finding_link` contains the id.
      4.1.x was not tested.
    - Save it and add it to the dashboard.
-6. Optional native filters: **Product** (child of Product suite) and **Defect type**. Optional big number
+6. Optional native filters: **Product** (child of Product suite), **Source** (`source`, the repo's source
+   system from the finding's `scm:<name>` tag; on an existing dataset first click **Sync columns from source**
+   after `make migrate`) and **Defect type**. Optional big number
    "Marked false positive (last 30 days)": `COUNT(*)` with `status = 'false_positive'` and `last_status_update`
    in the last 30 days.
 
 Known behaviour (accepted risk, AGENTS.md §8): HTML rendering applies to **every** column of the table, not only
-the link. `title`, `product` (Product name), `repo` (Engagement name) and `defect_type` (Test type name) come from
-DefectDojo, where users with Writer rights (and imported scanner reports) control them. The sanitiser removes
+the link. `title`, `product` (Product name), `repo` (Engagement name), `source` (finding tag) and `defect_type` (Test type
+name) come from DefectDojo, where users with Writer rights (and imported scanner reports) control them. The sanitiser removes
 scripts and event handlers, but `<a href>` links and `<img src>` images survive, so such a user can show a link
 or a remote image to every viewer of that division. Turning rendering off would also kill the review link.
 
