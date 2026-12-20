@@ -2,8 +2,9 @@
 
 Layout (what the sync expects):
   Product Type = product suite -> Product -> Engagement = repo -> Test (type) -> Finding
-Every finding carries the tag scm:gitlab or scm:azure-devops (the repo's source
-system, fixed per repo), which the sync copies into the `source` column.
+Every Engagement (repo) is named with its source system in front, `gitlab:<repo>` or
+`azure:<repo>` (fixed per repo), which the sync turns into the `source` column. An
+Engagement seeded by an older version without the prefix is renamed in place.
 
 Idempotent: every object is looked up by name before it is created, and a Test
 that already has findings gets no new ones. Run it as often as you like.
@@ -107,6 +108,11 @@ class Api:
         self._check(r, "POST", path)
         return r.json()
 
+    def patch(self, path: str, data: dict) -> dict:
+        r = self.s.patch(self.base + path, json=data, timeout=TIMEOUT)
+        self._check(r, "PATCH", path)
+        return r.json()
+
     def ensure(self, path: str, lookup: dict, data: dict) -> dict:
         """First object matching `lookup` (exactly), else POST lookup+data."""
         for obj in self.list(path, **lookup):
@@ -138,12 +144,12 @@ def plan(rng: random.Random, prefix: str):
     return out
 
 
-SCM_SOURCES = ("gitlab", "azure-devops")
+SCM_PREFIXES = ("gitlab:", "azure:")
 
 
-def scm_tag(repo: str) -> str:
-    """Source-system tag of a repo: fixed per repo name, and no draw from the seed's rng."""
-    return "scm:" + SCM_SOURCES[zlib.crc32(repo.encode("utf-8")) % len(SCM_SOURCES)]
+def repo_name(repo: str) -> str:
+    """Engagement name with the source prefix: fixed per repo, and no draw from the seed's rng."""
+    return SCM_PREFIXES[zlib.crc32(repo.encode("utf-8")) % len(SCM_PREFIXES)] + repo
 
 
 def finding_body(rng: random.Random, test_type: str, n: int) -> dict:
@@ -183,7 +189,7 @@ def seed(api: Api, prefix: str, total: int) -> str:
     if missing:
         raise SystemExit("test types missing in DefectDojo: %s" % ", ".join(missing))
 
-    suite_ids, tests = {}, []  # tests: (test_id, test_type, risk_acceptance, scm tag)
+    suite_ids, tests = {}, []  # tests: (test_id, test_type, risk_acceptance)
     n_products = n_engagements = 0
     start, end = (BASE_DATE - timedelta(days=200)).isoformat(), BASE_DATE.isoformat()
     for suite, products in layout:
@@ -196,7 +202,11 @@ def seed(api: Api, prefix: str, total: int) -> str:
                             "description": "Product %s (demo seed)" % product})
             n_products += 1
             for repo, types in repos:
-                e = api.ensure("engagements/", {"name": repo, "product": p["id"]},
+                name = repo_name(repo)
+                for old in api.list("engagements/", name=repo, product=p["id"]):
+                    if old["name"] == repo:  # seeded before the prefix: rename in place
+                        api.patch("engagements/%d/" % old["id"], {"name": name})
+                e = api.ensure("engagements/", {"name": name, "product": p["id"]},
                                {"engagement_type": "CI/CD", "status": "In Progress",
                                 "target_start": start, "target_end": end})
                 n_engagements += 1
@@ -204,11 +214,10 @@ def seed(api: Api, prefix: str, total: int) -> str:
                     test = api.ensure("tests/", {"engagement": e["id"], "test_type": type_ids[t]},
                                       {"title": t, "target_start": start + "T00:00:00Z",
                                        "target_end": end + "T00:00:00Z"})
-                    tests.append((test["id"], t, p.get("enable_simple_risk_acceptance", ra),
-                                  scm_tag(repo)))
+                    tests.append((test["id"], t, p.get("enable_simple_risk_acceptance", ra)))
 
     # Allocate every finding to a Test first (deterministic), then post per Test.
-    ra_tests = [i for i, (_, _, ra, _) in enumerate(tests) if ra]
+    ra_tests = [i for i, (_, _, ra) in enumerate(tests) if ra]
     planned = {i: [] for i in range(len(tests))}
     for n in range(1, total + 1):
         r = rng.random()
@@ -217,13 +226,13 @@ def seed(api: Api, prefix: str, total: int) -> str:
         planned[i].append((n, bucket))
 
     created = 0
-    for i, (test_id, t, _, scm) in enumerate(tests):
+    for i, (test_id, t, _) in enumerate(tests):
         if not planned[i] or api.get("findings/", test=test_id, limit=1)["count"] > 0:
             continue
         frng = random.Random("%d-%s-%d" % (2026, t, i))  # per-Test stream: reruns are stable
         for n, bucket in planned[i]:
             body = finding_body(frng, t, n)
-            body.update(test=test_id, found_by=[type_ids[t]], tags=[scm], **FLAGS[bucket])
+            body.update(test=test_id, found_by=[type_ids[t]], **FLAGS[bucket])
             api.post("findings/", body)
             created += 1
 

@@ -309,8 +309,9 @@ The table `security.defectdojo_findings` gets a column `source` and the view exp
 2. `make rbac-prod` (or, without the script, the dataset's **Sync columns from source** plus the steps in
    `docs/MANUAL_SETUP.md`): the dataset picks up the column, the dashboard gets the Source filter and column.
 3. Copy the new `airflow/dags/` into the Airflow DAG folder.
-4. Tag new imports `scm:<name>` (§5 "DefectDojo sync"). The next full sync fills `source` for every finding whose
-   tag is set.
+4. Name every repo (Engagement) `gitlab:<repo>` or `azure:<repo>` (§5 "DefectDojo sync"): rename the existing
+   Engagements in DefectDojo and change the import pipelines' `engagement_name`. The next full sync fills `source`
+   (and the new `repo` names) for every finding; a rename does not reach the 15-minute sync.
 
 The order of 1 and 3 is not critical: the old DAG writes to the new table (`source` defaults to `''`), and the new
 DAG writes to an unmigrated table without error, because ClickHouse 25.8 skips unknown JSON fields by default
@@ -381,18 +382,31 @@ The sync is the only writer of `security.defectdojo_findings` (user `dd_sync`).
 Test (type = defect type) → Finding. Division is **not** in DefectDojo: it is looked up from the product suite
 in `security.product_suites`.
 
-**Repo source (`source` column).** Which system a repo lives in (for example GitLab or Azure DevOps) comes from a
-finding tag `scm:<name>`. Set it at import time on every finding: `tags=scm:gitlab` (or `scm:azure-devops`) with
-`apply_tags_to_findings=true` on `import-scan` / `reimport-scan`. The sync lower-cases the name and writes it to
-`source`; a finding with no `scm:` tag gets `''`; a finding with several different ones gets them sorted and
-comma-joined (`azure-devops,gitlab`), so the conflict is visible. Other tags are ignored. The dashboard shows
-`source` in "Findings to review" and "Top repositories (open)" and has a **Source** filter. The finding API does
-not return the Engagement's `source_code_management_uri`, which is why the tag is used. Two more conventions keep
-repos apart: name each Engagement with the source in front (`gitlab:<group>/<repo>`, `azure:<project>/<repo>`),
-because DefectDojo finds the Engagement by name within a Product, so two same-named repos would otherwise share
-one; and set `source_code_management_uri` to the repo URL. **A tag change alone does not move
-`last_status_update`**, so the incremental sync does not pick it up; the next full sync (daily) rewrites every row.
-The demo seed tags every finding `scm:gitlab` or `scm:azure-devops`, fixed per repo.
+**Repo source (`source` column).** Which system a repo lives in comes from the **Engagement name's prefix**:
+name every Engagement `gitlab:<repo>` or `azure:<repo>` (with the import API: `engagement_name=gitlab:billing-api`).
+The same repo name can exist in GitLab and in Azure DevOps; the prefix keeps them two Engagements (DefectDojo
+finds the Engagement by name within a Product, so two same-named repos would otherwise share one, and their
+findings and false-positive decisions would mix). If one Product holds one repo, prefix the **Product** name too
+(`gitlab:billing-api`): Product names are unique across DefectDojo. If a name can repeat inside one source
+system (two GitLab groups, two Azure DevOps projects), use the path: `gitlab:<group>/<repo>`, `azure:<project>/<repo>`.
+
+| Engagement name | `source` |
+|---|---|
+| `gitlab:...` | `gitlab` |
+| `azure:...` or `azure-devops:...` | `azure-devops` |
+| no prefix, or another prefix | the finding's `scm:<name>` tag (below), else `''` |
+
+The prefix is case-insensitive. Only the prefixes in the table count (`SOURCE_PREFIXES` in
+`airflow/dags/dd_sync/transform.py`; add a line there for another system), so a typo such as `gitlb:` gives an empty
+source instead of a new one. `repo` keeps the full name with the prefix. **Fallback** for repos not yet renamed: a
+finding tag `scm:<name>` (set at import with `tags=scm:gitlab` and `apply_tags_to_findings=true`), lower-cased;
+several different ones are sorted and comma-joined (`azure-devops,gitlab`) so the conflict is visible. The
+dashboard shows `source` in "Findings to review" and "Top repositories (open)" and has a **Source** filter.
+**Renaming an Engagement (or changing a tag) does not move `last_status_update`**, so the incremental sync does not
+pick it up; the next full sync (daily) rewrites every row. The finding API does not return the Engagement's
+`source_code_management_uri`, so that field cannot be used; set it to the repo URL anyway, for people reading
+DefectDojo. The demo seed names every repo `gitlab:<repo>` or `azure:<repo>`, fixed per repo, and renames
+Engagements seeded by an older version in place.
 
 **Behaviour (from the code, `airflow/dags/dd_sync/sync.py`):**
 
@@ -700,7 +714,8 @@ ClickHouse volumes cannot be opened by 25.8 (tested): see §5 "Upgrade from v6.1
 
 The table renders HTML (`allow_render_html`) so that `finding_link` is a clickable link. The setting applies to
 **every** column of the table, not only the link: `title`, `product` (Product name), `repo` (Engagement name),
-`source` (finding tag) and `defect_type` (Test type name) are text that DefectDojo users with **Writer** rights (or
+`source` (fixed values from the Engagement name prefix, or a finding tag) and `defect_type` (Test type name) are
+text that DefectDojo users with **Writer** rights (or
 scanner reports they import) control. Superset sanitises the cell HTML: scripts and event handlers (`onclick`, `onerror`, ...) are
 removed, but `<a href>` links and `<img src>` images survive. So someone who can edit a Product, Engagement or
 finding in DefectDojo can show a link or a remote image to every viewer of that division (phishing link, or an
@@ -873,8 +888,9 @@ are unchanged.
 | Sandbox Airflow is still 2.10 although the hardened image was loaded | an old `.env` sets `AIRFLOW_IMAGE=apache/airflow:2.10.5`; delete the line (§5 "Inside the air gap") |
 | `make airflow-demo` tries to build `docker/airflow` or fails to pull | `AIRFLOW_IMAGE` (or `IMAGE_REGISTRY` / `IMAGE_TAG`) names an image that is neither local nor pullable; compose then builds `docker/airflow` under that name, which fails offline. Load `airgap-airflow-amd64.tar.gz` or fix the name |
 | Airflow warns that connection type `http` is unknown / stored as `generic` | the slim image has no HTTP provider; harmless for the DAG (§5 "The Airflow sandbox") |
-| Source column or filter is empty for a repo | (1) its findings have no `scm:<name>` tag: re-import with `tags=scm:<name>` and `apply_tags_to_findings=true`; (2) the tag was added after the finding was synced: a tag change does not move `last_status_update`, so wait for the daily full sync or run `make sync-full`; (3) `make migrate` was not run: the column is missing (§5 "Upgrade to the release with the `source` column") |
-| Source shows two names, e.g. `azure-devops,gitlab` | the finding carries two different `scm:` tags; remove the wrong one in DefectDojo, then a full sync |
+| Source column or filter is empty for a repo | (1) the Engagement name has no prefix, or one not in the table of §5 "DefectDojo sync" (a typo such as `gitlb:`), and its findings have no `scm:<name>` tag: rename it `gitlab:<repo>` / `azure:<repo>`; (2) it was renamed (or tagged) after the finding was synced: a rename does not move `last_status_update`, so wait for the daily full sync or run `make sync-full`; (3) `make migrate` was not run: the column is missing (§5 "Upgrade to the release with the `source` column") |
+| Source shows two names, e.g. `azure-devops,gitlab` | the Engagement has no name prefix and the finding carries two different `scm:` tags; rename the Engagement with its prefix (or remove the wrong tag), then a full sync |
+| GitLab and Azure DevOps findings of a same-named repo are mixed in one repo | both imports used the same `engagement_name` (and Product): name them `gitlab:<repo>` / `azure:<repo>` (§5 "DefectDojo sync"). Findings already imported into the shared Engagement stay there; re-import each source into its own Engagement and close or delete the mixed one |
 | Dashboard link opens the wrong host or an unreachable one | `DD_PUBLIC_URL` / Airflow Variable `defectdojo_public_url` is wrong. Fix it and run a full sync: `finding_url` is rebuilt only for rows the sync writes, and a full run writes all of them |
 | DefectDojo shows 403 "you don't have permission" after clicking a link | the manager's DefectDojo account has no role on that Product Type (Writer is needed to mark false positive). DefectDojo permissions are separate from Superset's: align them |
 | "Findings to review" shows `Unknown expression identifier` | Superset 6.1 raw-mode tables do not expand calculated columns on ClickHouse (it rewrites `` `col` `` to `"col"`); the chart is built in **aggregate** mode by `setup_rbac.py`. Rerun `make rbac` |

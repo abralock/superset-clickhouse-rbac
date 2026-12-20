@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 import pytest
 
 from dd_sync.config import Settings
-from dd_sync.transform import derive_status, parse_ts, scm_source, to_row, tombstone_row
+from dd_sync.transform import (derive_status, name_source, parse_ts, repo_source, scm_source,
+                               to_row, tombstone_row)
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "..", "fixtures", "finding_open.json")
 SYNCED = datetime(2026, 12, 11, 5, 30, 12, 345678, tzinfo=timezone.utc)
@@ -92,9 +93,50 @@ def test_scm_source(tags, expected):
     assert scm_source(tags) == expected
 
 
-def test_to_row_source_from_tags():
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("gitlab:billing-api", "gitlab"),
+        ("gitlab:group/sub/billing-api", "gitlab"),
+        ("azure:project/billing-api", "azure-devops"),
+        ("azure-devops:billing-api", "azure-devops"),
+        (" GitLab :billing-api", "gitlab"),
+        ("AZURE:billing-api", "azure-devops"),
+        ("billing-api", ""),
+        ("gitlab", ""),
+        (":billing-api", ""),
+        ("github:billing-api", ""),
+        ("gitlb:billing-api", ""),
+        ("https://gitlab.example/billing-api", ""),
+        ("", ""),
+        (None, ""),
+    ],
+)
+def test_name_source(name, expected):
+    assert name_source(name) == expected
+
+
+@pytest.mark.parametrize(
+    "name,tags,expected",
+    [
+        ("gitlab:billing-api", None, "gitlab"),
+        ("gitlab:billing-api", ["scm:azure-devops"], "gitlab"),  # the name wins
+        ("billing-api", ["scm:azure-devops"], "azure-devops"),  # no prefix: the tag
+        ("github:billing-api", ["scm:gitlab"], "gitlab"),  # unknown prefix: the tag
+        ("billing-api", [], ""),
+    ],
+)
+def test_repo_source(name, tags, expected):
+    assert repo_source(name, tags) == expected
+
+
+def test_to_row_source():
     assert row()["source"] == ""
     assert row(finding(tags=["scm:gitlab", "pci"]))["source"] == "gitlab"
+    f = finding(tags=["scm:azure-devops"])
+    f["related_fields"]["test"]["engagement"]["name"] = "gitlab:payments-api"
+    r = row(f)
+    assert (r["source"], r["repo"]) == ("gitlab", "gitlab:payments-api")  # repo keeps the prefix
 
 
 def test_duplicate_becomes_tombstone_row():
