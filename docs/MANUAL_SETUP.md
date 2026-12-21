@@ -339,6 +339,10 @@ see AGENTS.md §9.
      expand calculated columns (the query fails with `Unknown expression identifier finding_link`). Aggregate
      mode groups by every column; one row per finding remains because `finding_link` contains the id.
      4.1.x was not tested.
+   - **Time range: No filter** (the default for a new chart). Any range on `found_at` hides open findings first
+     found before it, and Superset's `Last <period>` ranges end at today 00:00, so findings found today would be
+     missing too. Use the same for every status chart (big numbers, Top repositories); only a trend chart over
+     `found_at` needs a window, and it should end at `now` (`setup_rbac.py` uses `90 days ago : now`).
    - Save it and add it to the dashboard.
 6. Optional native filters: **Product** (child of Product suite), **Source** (`source`, the repo's source
    system from the Engagement name prefix `gitlab:` / `azure:`; on an existing dataset first click **Sync columns from source**

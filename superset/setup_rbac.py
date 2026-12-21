@@ -157,13 +157,21 @@ def upsert_users(users: list[dict]) -> None:
             db.session.commit()
 
 
+NO_TIME_RANGE = "No filter"
+TREND_TIME_RANGE = "90 days ago : now"  # includes today; "Last quarter" ends at today 00:00
+
+
 def upsert_dashboard(cfg: dict, table, viewer_roles: list) -> None:
     from superset import db
     from superset.models.dashboard import Dashboard
     from superset.models.slice import Slice
 
     ds = f"{table.id}__table"
-    time_range = "Last quarter"
+    # Time range on found_at. Superset applies a chart's time_range to every query of the chart
+    # (through its found_at TEMPORAL_RANGE filter). The status charts must show every open
+    # finding, however old, so they use no range. Superset's "Last <period>" ranges end at today
+    # 00:00 (a finding found today would be missing until tomorrow), so the trend chart's window
+    # ends at "now" instead.
     charts = [
         ("Open findings", "big_number_total",
          {"metric": "count", "adhoc_filters": [_eq("status", "open")], **_big("open findings")}),
@@ -180,7 +188,7 @@ def upsert_dashboard(cfg: dict, table, viewer_roles: list) -> None:
           "stack": "Stack", "orientation": "vertical", "row_limit": 1000}),
         ("Findings over time by severity", "echarts_timeseries_line",
          {"x_axis": "found_at", "time_grain_sqla": "P1W", "metrics": ["count"],
-          "groupby": ["severity"], "row_limit": 10000}),
+          "groupby": ["severity"], "row_limit": 10000, "time_range": TREND_TIME_RANGE}),
         ("Findings by defect type", "pie",
          {"groupby": ["defect_type"], "metric": "count", "donut": True, "show_legend": True}),
         ("Top repositories (open)", "table",
@@ -208,9 +216,9 @@ def upsert_dashboard(cfg: dict, table, viewer_roles: list) -> None:
 
     slices = []
     for name, viz, extra in charts:
-        params = {"datasource": ds, "viz_type": viz, "time_range": time_range,
+        params = {"datasource": ds, "viz_type": viz, "time_range": NO_TIME_RANGE,
                   "adhoc_filters": [], **extra}
-        params["adhoc_filters"] = params["adhoc_filters"] + [_time_filter()]
+        params["adhoc_filters"] = params["adhoc_filters"] + [_time_filter(params["time_range"])]
         slc = db.session.query(Slice).filter_by(slice_name=name, datasource_id=table.id).one_or_none()
         if slc is None:
             slc = Slice(slice_name=name, datasource_type="table", datasource_id=table.id)
@@ -264,9 +272,9 @@ def _in(col, vals):
             "clause": "WHERE"}
 
 
-def _time_filter():
+def _time_filter(time_range):
     return {"expressionType": "SIMPLE", "subject": "found_at", "operator": "TEMPORAL_RANGE",
-            "comparator": "No filter", "clause": "WHERE"}
+            "comparator": time_range, "clause": "WHERE"}
 
 
 def _native_filter(column, label, dataset_id, slices, parent=None):

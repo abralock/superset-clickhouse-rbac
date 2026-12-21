@@ -86,6 +86,48 @@ def test_charts_exist(admin):
     assert "Findings by scanner" not in names
 
 
+TREND_CHART = "Findings over time by severity"
+
+
+def test_chart_time_ranges(admin):
+    """Status charts have no time range, so open findings of any age show; the trend chart's
+    window ends at now, so it includes today (Superset's "Last quarter" ends at today 00:00)."""
+    r = admin.get(f"{BASE}/api/v1/dashboard/{SLUG}/charts")
+    r.raise_for_status()
+    for c in r.json()["result"]:
+        fd = c["form_data"]
+        want = "90 days ago : now" if c["slice_name"] == TREND_CHART else "No filter"
+        assert fd["time_range"] == want, (c["slice_name"], fd["time_range"])
+        temporal = [f["comparator"] for f in fd.get("adhoc_filters", [])
+                    if f.get("operator") == "TEMPORAL_RANGE"]
+        assert temporal == [want], (c["slice_name"], temporal)
+
+
+def test_open_findings_kpi_counts_every_open_finding(admin, ds_id):
+    """The "Open findings" number, run as the dashboard runs it, equals the open findings the
+    user may see with no time filter at all."""
+    r = admin.get(f"{BASE}/api/v1/dashboard/{SLUG}/charts")
+    r.raise_for_status()
+    fd = next(c for c in r.json()["result"] if c["slice_name"] == "Open findings")["form_data"]
+    s = verify_rls.login("payments_manager", PASSWORD)
+
+    def count(form_data):
+        filters = [{"col": "status", "op": "==", "val": "open"}]
+        q = {"columns": [], "metrics": ["count"], "row_limit": 10, "extras": {"where": ""}}
+        if form_data is not None:  # as the dashboard sends it: time_range + the TEMPORAL_RANGE filter
+            filters += [{"col": f["subject"], "op": f["operator"], "val": f["comparator"]}
+                        for f in form_data["adhoc_filters"] if f.get("operator") == "TEMPORAL_RANGE"]
+            q["time_range"] = form_data["time_range"]
+        q["filters"] = filters
+        body = {"datasource": {"id": ds_id, "type": "table"}, "force": True, "queries": [q],
+                "result_format": "json", "result_type": "full"}
+        resp = s.post(f"{BASE}/api/v1/chart/data", json=body)
+        resp.raise_for_status()
+        return resp.json()["result"][0]["data"][0]["count"]
+
+    assert count(fd) == count(None) > 0
+
+
 # --- the dashboard's own query for "Findings to review" ---------------------------------
 # Derives the request from the chart's SAVED params, the way the table plugin does, so it
 # fails if the chart is switched to another query mode without the params staying valid
@@ -101,10 +143,11 @@ def frontend_query(params):
         columns, metrics = list(params["groupby"]), list(params.get("metrics") or [])
     filters = [{"col": f["subject"], "op": f["operator"], "val": f["comparator"]}
                for f in params.get("adhoc_filters", [])
-               if f.get("expressionType") == "SIMPLE" and f["operator"] == "=="]
+               if f.get("expressionType") == "SIMPLE" and f["operator"] in ("==", "TEMPORAL_RANGE")]
     orderby = [json.loads(o) for o in params.get("order_by_cols", [])]
     q = {"columns": columns, "filters": filters, "orderby": orderby,
-         "row_limit": params["row_limit"], "extras": {"having": "", "where": ""}}
+         "row_limit": params["row_limit"], "extras": {"having": "", "where": ""},
+         "time_range": params["time_range"]}  # the dashboard sends it with every query
     if metrics is not None:
         q["metrics"] = metrics
     return mode, q
