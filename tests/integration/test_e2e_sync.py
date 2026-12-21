@@ -16,7 +16,7 @@ import re
 import sys
 import time
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -67,31 +67,39 @@ def one(sql: str):
     return rows[0]
 
 
-def superset_query(username, ds_id, columns, metrics=("count",), filters=(), where=""):
+def superset_query(username, ds_id, columns, metrics=("count",), filters=(), where="",
+                   time_range=None):
+    """time_range: a chart's saved time_range, sent as the dashboard sends it (on found_at)."""
     s = verify_rls.login(username, SS_PASSWORD)
+    query = {"columns": list(columns), "metrics": list(metrics), "row_limit": 10000,
+             "orderby": [], "filters": list(filters), "extras": {"where": where},
+             "is_timeseries": False}
+    if time_range is not None:
+        query["time_range"] = time_range
     body = {
         "datasource": {"id": ds_id, "type": "table"}, "force": True,
-        "queries": [{"columns": list(columns), "metrics": list(metrics), "row_limit": 10000,
-                     "orderby": [], "filters": list(filters), "extras": {"where": where},
-                     "is_timeseries": False}],
-        "result_format": "json", "result_type": "full",
+        "queries": [query], "result_format": "json", "result_type": "full",
     }
     r = s.post(f"{verify_rls.BASE}/api/v1/chart/data", json=body)
     r.raise_for_status()
     return r.json()["result"][0]["data"]
 
 
-def chart_filters(ss_admin, name):
-    """The saved chart's adhoc filters as chart-data (filters, extra WHERE)."""
+def chart_form_data(ss_admin, name):
     slug = verify_rls.CONFIG["dashboard"]["slug"]
     r = ss_admin.get(f"{verify_rls.BASE}/api/v1/dashboard/{slug}/charts")
     r.raise_for_status()
-    chart = next(c for c in r.json()["result"] if c["slice_name"] == name)
+    return next(c for c in r.json()["result"] if c["slice_name"] == name)["form_data"]
+
+
+def chart_filters(ss_admin, name):
+    """The saved chart's adhoc filters as chart-data (filters, extra WHERE)."""
+    chart = {"form_data": chart_form_data(ss_admin, name)}
     filters, where = [], []
     for f in chart["form_data"].get("adhoc_filters", []):
         if f["expressionType"] == "SQL":
             where.append("(%s)" % f["sqlExpression"])
-        elif f["operator"] != "TEMPORAL_RANGE":
+        else:  # including the TEMPORAL_RANGE filter: Superset applies time_range through it
             filters.append({"col": f["subject"], "op": f["operator"], "val": f["comparator"]})
     return filters, " AND ".join(where)
 
@@ -99,7 +107,8 @@ def chart_filters(ss_admin, name):
 def fp_kpi(ss_admin, ds_id, username):
     filters, where = chart_filters(ss_admin, FP_CHART)
     assert {"col": "status", "op": "==", "val": "false_positive"} in filters
-    rows = superset_query(username, ds_id, [], ["count"], filters, where)
+    time_range = chart_form_data(ss_admin, FP_CHART)["time_range"]
+    rows = superset_query(username, ds_id, [], ["count"], filters, where, time_range)
     return int(rows[0]["count"]) if rows else 0
 
 
@@ -108,15 +117,17 @@ def view_row(fid):
                     % (VIEW, fid))
 
 
-def throwaway_finding(dd, ptypes, suite="gateway", test=None):
-    """A fresh finding on an existing payments Test, so destructive tests never touch seed data."""
+def throwaway_finding(dd, ptypes, suite="gateway", test=None, found=None):
+    """A fresh finding on an existing payments Test, so destructive tests never touch seed data.
+
+    found: the finding's date (DefectDojo `date`, the dashboard's found_at); default today."""
     if test is None:
         test = dd.get_json("tests/", engagement__product__prod_type=ptypes[suite],
                            limit=1)["results"][0]
     f = dd.post_json("findings/", {
         "test": test["id"], "found_by": [test["test_type"]],
         "title": "e2e throwaway %s" % uuid.uuid4().hex[:8], "severity": "Low",
-        "numerical_severity": "S3", "date": date.today().isoformat(),
+        "numerical_severity": "S3", "date": (found or date.today()).isoformat(),
         "description": "Created and deleted by tests/integration/test_e2e_sync.py",
         "active": True, "verified": True})
     return f["id"]
@@ -249,6 +260,37 @@ def test_deleted_finding_tombstoned(dd, ptypes):
         if not deleted:
             delete_finding(dd, fid)
             run_sync("full")
+
+
+STATUS_CHARTS = ("Open findings", "Critical + high open", "Top repositories (open)",
+                 "Findings to review", "Findings by product suite and severity",
+                 "Findings by defect type")
+
+
+def test_dashboard_time_range_keeps_today_and_old_findings(dd, ptypes, ss_admin, ds_id):
+    """The charts run with their saved time_range on found_at. An open finding found today and
+    one found 400 days ago must both be on every status chart; the trend chart covers the last
+    90 days up to now, so it has today's finding but not the old one."""
+    today = throwaway_finding(dd, ptypes)
+    old = throwaway_finding(dd, ptypes, found=date.today() - timedelta(days=400))
+    try:
+        run_sync("incremental")
+        assert len(view_row(today)) == 1 and len(view_row(old)) == 1
+        ids = {"col": "finding_id", "op": "IN", "val": [today, old]}
+        for name in STATUS_CHARTS + ("Findings over time by severity",):
+            form = chart_form_data(ss_admin, name)
+            filters, where = chart_filters(ss_admin, name)
+            rows = superset_query("payments_manager", ds_id, ["finding_id"], [], filters + [ids],
+                                  where, form["time_range"])
+            seen = {r["finding_id"] for r in rows}
+            expected = {today} if name == "Findings over time by severity" else {today, old}
+            if name == "Critical + high open":
+                expected = set()  # the throwaway findings are Low
+            assert seen == expected, (name, form["time_range"], seen)
+    finally:
+        delete_finding(dd, today)
+        delete_finding(dd, old)
+        run_sync("full")
 
 
 def test_seeded_repos_have_one_source():
