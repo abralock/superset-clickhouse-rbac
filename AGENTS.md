@@ -829,7 +829,7 @@ DefectDojo's own pins:
 
 | Group | Pins | Notes |
 |---|---|---|
-| Framework | `Django==5.2.17`, `djangorestframework==3.18.2`, `sqlparse==0.6.0` | Django 5.1.x has no fix for CVE-2026-15307, so 5.2 (forces patch (a)) |
+| Framework | `Django==5.2.20`, `djangorestframework==3.18.2`, `sqlparse==0.6.0` | Django 5.1.x has no fix for CVE-2026-15307, so 5.2 (forces patch (a)). 5.2.20 fixes CVE-2026-132092 (CRITICAL) and CVE-2026-124827, published after v6.1.0-r6 |
 | Crypto / TLS / auth | `cryptography==50.0.0`, `pyOpenSSL==26.4.0`, `PyJWT==2.14.0`, `oauthlib==4.0.1`, `social-auth-core==5.0.0`, `certifi==2026.10.18` | 26.4.0 is the first pyOpenSSL that accepts cryptography 50 |
 | HTTP | `urllib3==2.8.0` (1.26 -> 2), `requests==2.34.0`, `vcrpy==8.2.1` | `requests` is forced by social-auth-core 5; `vcrpy` is a test-only library upstream installs |
 | Other libraries | `GitPython==3.2.1`, `asteval==1.0.6`, `lxml==6.1.0`, `pillow==13.0.0` | |
@@ -879,6 +879,10 @@ arm64. Same gate as the others (Trivy 0.77.0, `--ignore-unfixed`, no `.trivyigno
 CI job `airflow-image`). The runtime user stays uid 50000 (`airflow`), as upstream; `WORKDIR`, `ENTRYPOINT` and `CMD`
 are unchanged.
 
+- **`apt-get upgrade`** (as root, before the pip workaround): the base is built on Docker Hardened Images (Debian 13),
+  whose repository publishes package fixes between Airflow releases. Added after v6.1.0-r6, when `linux-libc-dev`
+  6.12.121 (45 HIGH kernel CVEs, fixed in 6.12.122) failed the gate. So a fixable OS finding is cleared by a rebuild
+  (`docker build --pull --no-cache`), like the other images.
 - **The one finding of the stock image** is `setuptools 70.3.0` (CVE-2025-47273, fixed in 78.1.1). setuptools is not
   installed: Trivy reads it from the `pkg_resources` that pip vendors (`pip/_vendor/bom.cdx.json`). The CVE is in
   `setuptools.package_index`, which pip's vendored copy does not contain, so it is a version-match finding. Pinning

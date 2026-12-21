@@ -7,12 +7,16 @@
 # nothing at runtime.
 #
 # Hardening (0 fixable HIGH/CRITICAL, see AGENTS.md §8):
+#   * apt-get upgrade: the base's packages come from the Docker Hardened Images
+#     Debian repository, which publishes fixes between Airflow releases (for
+#     example linux-libc-dev 6.12.122, 45 HIGH kernel CVEs, 2026-12)
 #   * the one finding of the stock slim image (pip's vendored pkg_resources, which
 #     Trivy reports as setuptools 70.3.0) is removed, see below
 #   * pins for other vulnerable packages go in requirements-security.txt
 # Upstream USER (airflow, uid 50000), WORKDIR, ENTRYPOINT and CMD are kept unchanged.
 # Everything runs as the airflow user in the image's own environment
-# (/home/airflow/.local); root is used only to purge python3-pip, then USER 50000.
+# (/home/airflow/.local); root is used only for apt-get upgrade and to purge
+# python3-pip, then USER 50000.
 #
 # The build fails in seconds if requirements-security.txt was reviewed for another
 # Airflow version, and at the end on broken dependency constraints (pip check).
@@ -59,6 +63,8 @@ RUN set -eux; \
 # and Trivy 0.77 does not report it (the file belongs to an OS package, and Trivy's Python analyzers do not open .whl archives).
 USER root
 RUN set -eux; export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get upgrade -y --no-install-recommends; \
     dpkg-query -W -f='${Package}\n' > /tmp/pkgs.before; \
     apt-get purge -y python3-pip; \
     dpkg-query -W -f='${Package}\n' > /tmp/pkgs.after; \
