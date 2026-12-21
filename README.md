@@ -114,7 +114,10 @@ that machine's 8080 was busy.)
 Everything comes from DefectDojo (Product Type = product suite, Product, Engagement = repo, Test type =
 defect type). The sync maps each product suite to a division with `security.product_suites` (names must equal
 the DefectDojo Product Type names exactly). A suite without a mapping is stored with an empty division and is
-visible only to `Admin`/`Sec_Leadership`. Details, Airflow connections and the service user (global Reader):
+visible only to `Admin`/`Sec_Leadership`. The repo's source system comes from the Engagement name's prefix
+(`gitlab:<repo>`, `azure:<repo>`; so the same repo name in GitLab and Azure DevOps stays two repos) and shows
+as the dashboard's **Source** column and filter. Pipeline import examples (GitLab CI, Azure DevOps), Airflow
+connections and the service user (global Reader):
 [AGENTS.md §5](AGENTS.md#5-common-tasks).
 
 ## Access model in one paragraph

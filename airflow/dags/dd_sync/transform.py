@@ -40,6 +40,42 @@ def derive_status(f: dict) -> str:
     return "inactive"
 
 
+# Engagement (repo) name prefix -> source system. Repos are named `<prefix>:<repo>`
+# (`gitlab:billing-api`, `azure:billing-api`), so the same repo name in two source systems
+# stays two repos. Only these prefixes count; to add a system, add a line here.
+SOURCE_PREFIXES = {"gitlab": "gitlab", "azure": "azure-devops", "azure-devops": "azure-devops"}
+SCM_TAG_PREFIX = "scm:"
+
+
+def name_source(name) -> str:
+    """Source system from the Engagement name's prefix (`gitlab:x` -> 'gitlab'), else ''.
+
+    Case and spaces around the prefix are ignored. A name without a colon, or with a prefix
+    not in SOURCE_PREFIXES (a typo, `https://...`), gives ''.
+    """
+    head, sep, _ = str(name or "").partition(":")
+    return SOURCE_PREFIXES.get(head.strip().lower(), "") if sep else ""
+
+
+def scm_source(tags) -> str:
+    """Fallback for repos without a name prefix: the finding's `scm:<name>` tag(s).
+
+    Lower-cased; no tag gives ''; several different scm tags are all kept, sorted and
+    comma-joined, so a conflict stays visible.
+    """
+    names = set()
+    for tag in tags or ():
+        text = str(tag).strip().lower()
+        if text.startswith(SCM_TAG_PREFIX) and text[len(SCM_TAG_PREFIX):].strip():
+            names.add(text[len(SCM_TAG_PREFIX):].strip())
+    return ",".join(sorted(names))
+
+
+def repo_source(engagement_name, tags) -> str:
+    """The `source` column: the Engagement name prefix wins; the scm tag is the fallback."""
+    return name_source(engagement_name) or scm_source(tags)
+
+
 def to_row(f: dict, division_map: Dict[str, str], public_url: str, synced_at: datetime) -> dict:
     test = f["related_fields"]["test"]
     engagement = test["engagement"]
@@ -54,6 +90,7 @@ def to_row(f: dict, division_map: Dict[str, str], public_url: str, synced_at: da
         "product_id": int(product["id"]),
         "product": product["name"],
         "repo": engagement["name"],
+        "source": repo_source(engagement["name"], f.get("tags")),
         "defect_type": test["test_type"]["name"],
         "title": f.get("title") or "",
         "severity": (f.get("severity") or "").lower(),

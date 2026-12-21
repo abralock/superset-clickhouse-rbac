@@ -2,6 +2,9 @@
 
 Layout (what the sync expects):
   Product Type = product suite -> Product -> Engagement = repo -> Test (type) -> Finding
+Every Engagement (repo) is named with its source system in front, `gitlab:<repo>` or
+`azure:<repo>` (fixed per repo), which the sync turns into the `source` column. An
+Engagement seeded by an older version without the prefix is renamed in place.
 
 Idempotent: every object is looked up by name before it is created, and a Test
 that already has findings gets no new ones. Run it as often as you like.
@@ -17,6 +20,7 @@ import argparse
 import os
 import random
 import sys
+import zlib
 from datetime import date, timedelta
 
 import requests
@@ -104,6 +108,11 @@ class Api:
         self._check(r, "POST", path)
         return r.json()
 
+    def patch(self, path: str, data: dict) -> dict:
+        r = self.s.patch(self.base + path, json=data, timeout=TIMEOUT)
+        self._check(r, "PATCH", path)
+        return r.json()
+
     def ensure(self, path: str, lookup: dict, data: dict) -> dict:
         """First object matching `lookup` (exactly), else POST lookup+data."""
         for obj in self.list(path, **lookup):
@@ -133,6 +142,14 @@ def plan(rng: random.Random, prefix: str):
             products.append(("%s-%s" % (suite, noun), ra, repos))
         out.append((suite, products))
     return out
+
+
+SCM_PREFIXES = ("gitlab:", "azure:")
+
+
+def repo_name(repo: str) -> str:
+    """Engagement name with the source prefix: fixed per repo, and no draw from the seed's rng."""
+    return SCM_PREFIXES[zlib.crc32(repo.encode("utf-8")) % len(SCM_PREFIXES)] + repo
 
 
 def finding_body(rng: random.Random, test_type: str, n: int) -> dict:
@@ -185,7 +202,11 @@ def seed(api: Api, prefix: str, total: int) -> str:
                             "description": "Product %s (demo seed)" % product})
             n_products += 1
             for repo, types in repos:
-                e = api.ensure("engagements/", {"name": repo, "product": p["id"]},
+                name = repo_name(repo)
+                for old in api.list("engagements/", name=repo, product=p["id"]):
+                    if old["name"] == repo:  # seeded before the prefix: rename in place
+                        api.patch("engagements/%d/" % old["id"], {"name": name})
+                e = api.ensure("engagements/", {"name": name, "product": p["id"]},
                                {"engagement_type": "CI/CD", "status": "In Progress",
                                 "target_start": start, "target_end": end})
                 n_engagements += 1

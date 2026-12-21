@@ -122,6 +122,24 @@ def throwaway_finding(dd, ptypes, suite="gateway", test=None):
     return f["id"]
 
 
+def throwaway_repo(dd, ptypes, tag, repo):
+    """A new Product (in gateway) with one Engagement named `repo` and one Trivy Test.
+    The caller deletes the Product (`delete_product`)."""
+    today = date.today().isoformat()
+    product = dd.post_json("products/", {
+        "name": "e2e-throwaway-%s" % tag, "prod_type": ptypes["gateway"],
+        "description": "Created and deleted by tests/integration/test_e2e_sync.py"})
+    eng = dd.post_json("engagements/", {
+        "name": repo, "product": product["id"], "engagement_type": "CI/CD",
+        "status": "In Progress", "target_start": today, "target_end": today})
+    test_type = next(t for t in dd.list("test_types/", name="Trivy Scan")
+                     if t["name"] == "Trivy Scan")
+    test = dd.post_json("tests/", {
+        "engagement": eng["id"], "test_type": test_type["id"], "title": "Trivy Scan",
+        "target_start": today + "T00:00:00Z", "target_end": today + "T00:00:00Z"})
+    return product, eng, test
+
+
 def delete_finding(dd, fid):
     dd.call("DELETE", "findings/%d/" % fid, ok=(404,))
     assert dd.call("GET", "findings/%d/" % fid, ok=(404,)).status_code == 404
@@ -233,6 +251,50 @@ def test_deleted_finding_tombstoned(dd, ptypes):
             run_sync("full")
 
 
+def test_seeded_repos_have_one_source():
+    """The seed names every repo gitlab:<repo> or azure:<repo>; source follows the prefix."""
+    rows = ch_query("SELECT repo, groupUniqArray(source) AS s FROM %s GROUP BY repo" % VIEW)
+    assert rows
+    want = {"gitlab": "gitlab", "azure": "azure-devops"}
+    bad = [r for r in rows if r["s"] != [want.get(r["repo"].split(":")[0])]]
+    assert not bad, bad[:5]
+    assert {r["s"][0] for r in rows} == {"gitlab", "azure-devops"}
+
+
+def test_source_from_name_prefix_then_tag(dd, ptypes, ds_id):
+    """No prefix: the scm tag is used. Prefix added (a rename): the prefix wins over the tag."""
+    tag = uuid.uuid4().hex[:8]
+    repo = "e2e-throwaway-%s-repo" % tag
+    product, eng, test = throwaway_repo(dd, ptypes, tag, repo)
+    deleted = False
+    try:
+        fid = throwaway_finding(dd, ptypes, test=test)
+        dd.patch("findings/%d/" % fid, {"tags": ["scm:gitlab", "e2e"]})
+        run_sync("incremental")
+        assert ch_query("SELECT repo, source FROM %s WHERE finding_id=%d" % (VIEW, fid)) == \
+            [{"repo": repo, "source": "gitlab"}]
+
+        # A rename does not move last_status_update: the full sync rewrites every row.
+        dd.patch("engagements/%d/" % eng["id"], {"name": "azure:" + repo})
+        run_sync("full")
+        assert ch_query("SELECT repo, source FROM %s WHERE finding_id=%d" % (VIEW, fid)) == \
+            [{"repo": "azure:" + repo, "source": "azure-devops"}]
+
+        # Superset exposes the column, under RLS, to a division user.
+        by_id = [{"col": "finding_id", "op": "==", "val": fid}]
+        rows = superset_query("payments_manager", ds_id, ["source"], filters=by_id)
+        assert [r["source"] for r in rows] == ["azure-devops"], rows
+
+        delete_product(dd, product)
+        deleted = True
+        run_sync("full")
+        assert view_row(fid) == []
+    finally:
+        if not deleted:
+            delete_product(dd, product)
+            run_sync("full")
+
+
 def global_roles(dd, uid):
     # Filtered client-side too: a server that ignored `user=` must not make us touch others.
     return [g for g in dd.list("global_roles/", user=uid) if g["user"] == uid]
@@ -308,10 +370,11 @@ def test_partial_permission_loss_not_tombstoned(dd, ptypes, caplog):
         assert st.live_count() == live
 
 
-def _product_gone(dd, pid, timeout=60):
+def delete_product(dd, product, timeout=60):
+    dd.call("DELETE", "products/%d/" % product["id"], ok=(404,))
     deadline = time.time() + timeout
-    while dd.call("GET", "products/%d/" % pid, ok=(404,)).status_code != 404:
-        assert time.time() < deadline, "product %d still exists after DELETE" % pid
+    while dd.call("GET", "products/%d/" % product["id"], ok=(404,)).status_code != 404:
+        assert time.time() < deadline, "product %d still exists after DELETE" % product["id"]
         time.sleep(1)
 
 
@@ -322,27 +385,14 @@ def test_deleted_product_findings_tombstoned(dd, ptypes):
     uid = next(u for u in dd.list("users/", username=name) if u["username"] == name)["id"]
     assert global_roles(dd, uid), "dd_sync must have its global Reader role"
     tag = uuid.uuid4().hex[:8]
-    today = date.today().isoformat()
-    product = dd.post_json("products/", {
-        "name": "e2e-throwaway-%s" % tag, "prod_type": ptypes["gateway"],
-        "description": "Created and deleted by tests/integration/test_e2e_sync.py"})
+    product, _, test = throwaway_repo(dd, ptypes, tag, "e2e-throwaway-%s-repo" % tag)
     deleted = False
     try:
-        eng = dd.post_json("engagements/", {
-            "name": "e2e-throwaway-%s-repo" % tag, "product": product["id"],
-            "engagement_type": "CI/CD", "status": "In Progress",
-            "target_start": today, "target_end": today})
-        test_type = next(t for t in dd.list("test_types/", name="Trivy Scan")
-                         if t["name"] == "Trivy Scan")
-        test = dd.post_json("tests/", {
-            "engagement": eng["id"], "test_type": test_type["id"], "title": "Trivy Scan",
-            "target_start": today + "T00:00:00Z", "target_end": today + "T00:00:00Z"})
         fids = [throwaway_finding(dd, ptypes, test=test) for _ in range(2)]
         run_sync("incremental")
         assert all(len(view_row(f)) == 1 for f in fids)
 
-        dd.call("DELETE", "products/%d/" % product["id"])
-        _product_gone(dd, product["id"])
+        delete_product(dd, product)
         deleted = True
         assert all(dd.call("GET", "findings/%d/" % f, ok=(404,)).status_code == 404
                    for f in fids)
@@ -351,8 +401,7 @@ def test_deleted_product_findings_tombstoned(dd, ptypes):
         assert all(view_row(f) == [] for f in fids)
     finally:
         if not deleted:
-            dd.call("DELETE", "products/%d/" % product["id"], ok=(404,))
-            _product_gone(dd, product["id"])
+            delete_product(dd, product)
             run_sync("full")
 
 

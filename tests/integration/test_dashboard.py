@@ -121,7 +121,7 @@ def test_findings_to_review_as_the_dashboard_runs_it(admin, ds_id):
     assert params.get("allow_render_html") is True
     mode, q = frontend_query(params)
     expected = ["finding_link", "severity", "title", "product_suite", "product",
-                "repo", "defect_type", "found_at"]
+                "repo", "source", "defect_type", "found_at"]
     assert q["columns"] == expected, (mode, q["columns"])
     assert q["orderby"], "chart saves no ordering"
 
