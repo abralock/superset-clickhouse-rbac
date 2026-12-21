@@ -112,6 +112,7 @@ Repository layout (the same files are inside the Superset image under `/app/docs
 AGENTS.md                         this file
 README.md                         human quick start
 docs/MANUAL_SETUP.md              step-by-step manual setup of roles + RLS in the web UI
+docs/REPO_SOURCE.md               flow diagrams and screenshots of the repo source (gitlab: / azure: Engagement names)
 docker-compose.yml                full stack
 .env.example                      every setting; copy to .env
 Makefile                          up / rbac / verify / scan / save ...
@@ -406,7 +407,7 @@ dashboard shows `source` in "Findings to review" and "Top repositories (open)" a
 pick it up; the next full sync (daily) rewrites every row. The finding API does not return the Engagement's
 `source_code_management_uri`, so that field cannot be used; set it to the repo URL anyway, for people reading
 DefectDojo. The demo seed names every repo `gitlab:<repo>` or `azure:<repo>`, fixed per repo, and renames
-Engagements seeded by an older version in place.
+Engagements seeded by an older version in place. Flow diagrams and screenshots: `docs/REPO_SOURCE.md`.
 
 **Import from a pipeline.** The import API is unchanged; only `engagement_name` carries the prefix. Use
 `reimport-scan` for pipelines that run on every build (it updates the same Test and closes findings that are gone;
