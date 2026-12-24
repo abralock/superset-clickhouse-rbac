@@ -113,6 +113,7 @@ AGENTS.md                         this file
 README.md                         human quick start
 docs/MANUAL_SETUP.md              step-by-step manual setup of roles + RLS in the web UI
 docs/REPO_SOURCE.md               flow diagrams and screenshots of the repo source (gitlab: / azure: Engagement names)
+docs/presentation/                leadership briefing: PowerPoint deck, the brief to recreate it, two screenshots (synthetic data)
 docker-compose.yml                full stack
 .env.example                      every setting; copy to .env
 Makefile                          up / rbac / verify / scan / save ...
