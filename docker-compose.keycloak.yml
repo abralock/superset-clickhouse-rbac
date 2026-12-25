@@ -1,7 +1,7 @@
 # TEST ONLY: a Keycloak 26.4 in development mode, and Keycloak sign-in switched on in the
 # test DefectDojo (docker-compose.defectdojo.yml), which stays without it unless this file is used.
-# The upstream image: not hardened by us, not in the air-gap files. Inside the company, use the
-# corporate Keycloak instead.
+# The upstream image: not hardened by us, not in the air-gap files. Set KEYCLOAK_IMAGE in .env to run
+# another copy, e.g. the internal registry's. A real DefectDojo uses the corporate Keycloak instead.
 #
 #   make keycloak-up     (Keycloak http://localhost:${KEYCLOAK_PORT:-8180}, console: admin / KEYCLOAK_ADMIN_PASSWORD)
 #   make keycloak-down
@@ -29,7 +29,7 @@ x-dd-keycloak: &dd-keycloak
 
 services:
   keycloak:
-    image: quay.io/keycloak/keycloak:26.4
+    image: ${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.4}
     profiles: ["keycloak"]
     command: ["start-dev", "--import-realm"]
     mem_limit: 1g

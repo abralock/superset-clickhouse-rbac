@@ -4,11 +4,15 @@ name: ci
 # and the two hardened DefectDojo images, block on any fixable HIGH/CRITICAL
 # vulnerability in the four production images or any repo secret/misconfiguration,
 # then start the full stack with the hardened DefectDojo, sync it into ClickHouse,
-# prove RLS works for every demo user, and run one real task on the hardened
-# Airflow 3.4.1 image. The DAGs are also parse-checked on apache/airflow:2.10.5.
-# The DefectDojo images are scanned in their own job (defectdojo-images) and the
-# Airflow image in airflow-image, so a CVE published later in a third-party base
-# fails only that job, not this one.
+# prove RLS works for every demo user, sign in through a test Keycloak, and run one
+# real task on the hardened Airflow 3.4.1 image. The DAGs are also parse-checked on
+# apache/airflow:2.10.5.
+# The DefectDojo images are scanned in their own job (defectdojo-images, which also
+# runs the Keycloak add-on's tests) and the Airflow image in airflow-image, so a CVE
+# published later in a third-party base fails only that job, not this one.
+# sync-defectdojo-2-40 repeats the sync and the RLS check against DefectDojo 2.40.3
+# (the 6.1.0-r7 images), the version the company runs. Remove that job when the
+# company has left 2.40.
 # They are released (release.yml) but not part of airgap-images-amd64.tar.gz (they
 # ship in airgap-defectdojo-amd64.tar.gz and airgap-airflow-amd64.tar.gz).
 on:
@@ -44,6 +48,9 @@ jobs:
         run: docker compose up -d --wait --wait-timeout 600
       - name: DefectDojo sync, RBAC / RLS and integration tests
         run: make migrate defectdojo-up defectdojo-check-worker defectdojo-seed sync-full rbac verify test-integration
+      # Keycloak is removed again: the steps after this one run without it.
+      - name: Keycloak sign-in to DefectDojo
+        run: make keycloak-up test-keycloak keycloak-down
       - name: Airflow task run (incremental sync DAG)
         run: |
           make airflow-demo
@@ -53,8 +60,41 @@ jobs:
         if: failure()
         run: |
           docker compose logs --tail 200
-          docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo logs --tail 100 dd-uwsgi dd-initializer || true
+          docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml -f docker-compose.keycloak.yml \
+            --profile defectdojo --profile keycloak logs --tail 100 dd-uwsgi dd-initializer keycloak || true
           docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow logs --tail 100 airflow || true
+
+  # The corporate DefectDojo is still 2.40; docker/defectdojo now builds 3.6. The sync,
+  # the seed and the RLS check must keep working with the released 2.40.3 images.
+  sync-defectdojo-2-40:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DD_DJANGO_IMAGE: ghcr.io/abralock/repo-scan-defectdojo:6.1.0-r7
+      DD_NGINX_IMAGE: ghcr.io/abralock/repo-scan-defectdojo-nginx:6.1.0-r7
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Prepare env
+        run: cp .env.example .env
+      # Pulled first: for an image it cannot find, compose would build 3.6 under this name.
+      - name: Pull the DefectDojo 2.40.3 images
+        run: docker pull -q "$DD_DJANGO_IMAGE" && docker pull -q "$DD_NGINX_IMAGE"
+      - name: Build the four production images
+        run: docker compose build
+      - name: Start stack
+        run: docker compose up -d --wait --wait-timeout 600
+      - name: Start DefectDojo and check that it is 2.40.3
+        run: |
+          make migrate defectdojo-up defectdojo-check-worker
+          docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo \
+            exec -T dd-uwsgi grep -E '^__version__ = .2\.40\.3.$' /app/dojo/__init__.py
+      - name: Sync, RBAC / RLS and end-to-end test
+        run: make defectdojo-seed sync-full rbac verify test-integration T=tests/integration/test_e2e_sync.py
+      - name: Logs on failure
+        if: failure()
+        run: |
+          docker compose logs --tail 200
+          docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo logs --tail 100 dd-uwsgi dd-initializer || true
 
   defectdojo-images:
     runs-on: ubuntu-latest
@@ -67,6 +107,10 @@ jobs:
         run: docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo build dd-initializer defectdojo-nginx
       - name: Vulnerability gate (DefectDojo images)
         run: make scan-defectdojo
+      - name: Build Postgres image (database of the add-on tests)
+        run: docker compose build postgres
+      - name: Keycloak add-on tests
+        run: tests/defectdojo/run_keycloak_tests.sh ghcr.io/abralock/repo-scan-defectdojo:latest
 
   airflow-image:
     runs-on: ubuntu-latest
