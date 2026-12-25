@@ -129,21 +129,23 @@ def _full(s: Settings, dd: DefectDojoClient, store: Store, now: datetime,
     if len(gone) < len(candidates):
         log.warning("%d findings missed by paging still exist in DefectDojo; not tombstoned",
                     len(candidates) - len(gone))
-    # DefectDojo answers 404 for a finding the caller cannot see. With a global role (or as
-    # a superuser) the sync user sees everything, so a 404 is a deletion (deleted Products
-    # included).
-    # Without one, a 404 only means "deleted" when the finding's product is visible to the
-    # sync user; the rest (incl. deleted Products) stay until the role is fixed (same
+    # DefectDojo answers 404 for a finding the caller cannot see. When the sync user sees
+    # everything (a global role on 2.x, staff on 3.x, or a superuser), a 404 is a deletion
+    # (deleted Products included).
+    # Otherwise a 404 only means "deleted" when the finding's product is visible to the
+    # sync user; the rest (incl. deleted Products) stay until the access is fixed (same
     # division, so no leak).
-    if gone and not dd.has_global_role():
-        log.warning("the DefectDojo sync user has no global role; findings in products it "
-                    "cannot see are never tombstoned \u2014 give it global Reader")
+    if gone and not dd.sees_everything():
+        log.warning("the DefectDojo sync user does not see every product; findings in products "
+                    "it cannot see are never tombstoned \u2014 give it global Reader "
+                    "(DefectDojo 2.x) or staff status (3.x)")
         visible = set(dd.products())
         product_of = store.product_ids_of(set(gone))
         hidden = [fid for fid in gone if product_of.get(fid) not in visible]
         if hidden:
             log.warning("%d findings in products not visible to the sync user were not "
-                        "tombstoned \u2014 check the sync user has global Reader", len(hidden))
+                        "tombstoned \u2014 check the sync user has global Reader (DefectDojo 2.x) "
+                        "or staff status (3.x)", len(hidden))
             gone = [fid for fid in gone if product_of.get(fid) in visible]
     store.write([tombstone_row(fid, now) for fid in gone])
     return SyncResult("full", run.fetched, run.written, len(gone), unmapped, [])

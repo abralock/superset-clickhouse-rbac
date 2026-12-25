@@ -22,7 +22,8 @@ from pathlib import Path
 import pytest
 
 from ch import ADMIN, ch_insert, ch_query
-from dd import dd_admin, dd_login, run_sync, store
+from dd import (dd_admin, dd_login, grant_everything, grant_product_type, has_everything,
+                revoke_everything, revoke_product_type, run_sync, store)
 from dd_sync.sync import GuardError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "superset"))
@@ -337,34 +338,23 @@ def test_source_from_name_prefix_then_tag(dd, ptypes, ds_id):
             run_sync("full")
 
 
-def global_roles(dd, uid):
-    # Filtered client-side too: a server that ignored `user=` must not make us touch others.
-    return [g for g in dd.list("global_roles/", user=uid) if g["user"] == uid]
-
-
 def test_guard_on_reduced_permissions(dd, ptypes):
     name = os.environ["DD_SYNC_USER"]
     user = next(u for u in dd.list("users/", username=name) if u["username"] == name)
-    roles = {r["name"]: r["id"] for r in dd.list("roles/")}
     st = store()
     live = st.live_count()
     tombs = dead_count()
-    member = None
     try:
-        for g in global_roles(dd, user["id"]):
-            dd.call("DELETE", "global_roles/%d/" % g["id"])
-        member = dd.post_json("product_type_members/", {
-            "user": user["id"], "product_type": ptypes["gateway"], "role": roles["Reader"]})
+        revoke_everything(dd, user["id"])
+        grant_product_type(dd, user["id"], ptypes["gateway"])
 
         with pytest.raises(GuardError):
             run_sync("full")
         assert st.live_count() == live
         assert dead_count() == tombs  # no new tombstones
     finally:
-        if not global_roles(dd, user["id"]):
-            dd.post_json("global_roles/", {"user": user["id"], "role": roles["Reader"]})
-        if member is not None:
-            dd.call("DELETE", "product_type_members/%d/" % member["id"], ok=(404,))
+        grant_everything(dd, user["id"])
+        revoke_product_type(dd, user["id"], ptypes["gateway"])
         run_sync("full")
         assert st.live_count() == live
 
@@ -374,7 +364,6 @@ def test_partial_permission_loss_not_tombstoned(dd, ptypes, caplog):
     findings 404 for dd_sync, but they must not be tombstoned; one warning counts them."""
     name = os.environ["DD_SYNC_USER"]
     user = next(u for u in dd.list("users/", username=name) if u["username"] == name)
-    roles = {r["name"]: r["id"] for r in dd.list("roles/")}
     st = store()
     live = st.live_count()
     tombs = dead_count()
@@ -383,14 +372,13 @@ def test_partial_permission_loss_not_tombstoned(dd, ptypes, caplog):
     hidden_suite = min((c, n) for n, c in sizes.items() if n in ptypes)[1]
     assert sizes[hidden_suite] > 0
     assert live - sizes[hidden_suite] >= 0.8 * live, "pick a smaller product type"
-    members = []
+    granted = []
     try:
-        for g in global_roles(dd, user["id"]):
-            dd.call("DELETE", "global_roles/%d/" % g["id"])
+        revoke_everything(dd, user["id"])
         for suite, pt in sorted(ptypes.items()):
             if suite != hidden_suite:
-                members.append(dd.post_json("product_type_members/", {
-                    "user": user["id"], "product_type": pt, "role": roles["Reader"]}))
+                grant_product_type(dd, user["id"], pt)
+                granted.append(pt)
 
         with caplog.at_level(logging.WARNING, logger="dd_sync"):
             result = run_sync("full")
@@ -402,12 +390,12 @@ def test_partial_permission_loss_not_tombstoned(dd, ptypes, caplog):
             re.match(r"^(\d+) findings in products not visible to the sync user were not "
                      r"tombstoned", r.getMessage()) for r in caplog.records) if m]
         assert counts == [sizes[hidden_suite]], (hidden_suite, counts)
-        assert len([r for r in caplog.records if "has no global role" in r.getMessage()]) == 1
+        assert len([r for r in caplog.records
+                    if "does not see every product" in r.getMessage()]) == 1
     finally:
-        if not global_roles(dd, user["id"]):
-            dd.post_json("global_roles/", {"user": user["id"], "role": roles["Reader"]})
-        for m in members:
-            dd.call("DELETE", "product_type_members/%d/" % m["id"], ok=(404,))
+        grant_everything(dd, user["id"])
+        for pt in granted:
+            revoke_product_type(dd, user["id"], pt)
         run_sync("full")
         assert st.live_count() == live
 
@@ -425,7 +413,7 @@ def test_deleted_product_findings_tombstoned(dd, ptypes):
     product nobody sees) are tombstoned by the full sync."""
     name = os.environ["DD_SYNC_USER"]
     uid = next(u for u in dd.list("users/", username=name) if u["username"] == name)["id"]
-    assert global_roles(dd, uid), "dd_sync must have its global Reader role"
+    assert has_everything(dd, uid), "dd_sync must see everything (global Reader / staff)"
     tag = uuid.uuid4().hex[:8]
     product, _, test = throwaway_repo(dd, ptypes, tag, "e2e-throwaway-%s-repo" % tag)
     deleted = False

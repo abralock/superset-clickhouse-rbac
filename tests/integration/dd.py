@@ -1,4 +1,4 @@
-"""DefectDojo + sync helpers for the end-to-end tests (real DefectDojo 2.40.3).
+"""DefectDojo + sync helpers for the end-to-end tests (a real DefectDojo, 2.40 or 3.x).
 
 The DefectDojo URL always comes from the environment (DD_API_URL); never hard-code it.
 """
@@ -62,6 +62,66 @@ def dd_login(username: str, password: str) -> Dd:
 
 def dd_admin() -> Dd:
     return dd_login(os.environ["DD_ADMIN_USER"], os.environ["DD_ADMIN_PASSWORD"])
+
+
+def is_v3(dd: Dd) -> bool:
+    """True on DefectDojo 3.x, which has no roles: `roles/` answers 404."""
+    return dd.call("GET", "roles/", ok=(404,)).status_code == 404
+
+
+# What "sees every Product" means: a global Reader role on 2.40, `is_staff` on 3.x. Product Type
+# access: a Reader membership on 2.40, `authorized_users` on 3.x. Every helper is idempotent and
+# touches only the one user (and, on 3.x, keeps the other members of a Product Type).
+
+def has_everything(dd: Dd, uid: int) -> bool:
+    if is_v3(dd):
+        return dd.get_json("users/%d/" % uid)["is_staff"] is True
+    # Filtered client-side too: a server that ignored `user=` must not make us touch others.
+    return any(g["user"] == uid for g in dd.list("global_roles/", user=uid))
+
+
+def grant_everything(dd: Dd, uid: int) -> None:
+    if has_everything(dd, uid):
+        return
+    if is_v3(dd):
+        dd.patch("users/%d/" % uid, {"is_staff": True})
+    else:
+        roles = {r["name"]: r["id"] for r in dd.list("roles/")}
+        dd.post_json("global_roles/", {"user": uid, "role": roles["Reader"]})
+
+
+def revoke_everything(dd: Dd, uid: int) -> None:
+    if is_v3(dd):
+        dd.patch("users/%d/" % uid, {"is_staff": False})
+        return
+    for g in dd.list("global_roles/", user=uid):
+        if g["user"] == uid:
+            dd.call("DELETE", "global_roles/%d/" % g["id"], ok=(404,))
+
+
+def grant_product_type(dd: Dd, uid: int, pt_id: int) -> None:
+    if is_v3(dd):
+        members = dd.get_json("product_types/%d/" % pt_id)["authorized_users"]
+        if uid not in members:  # PATCH replaces the list
+            dd.patch("product_types/%d/" % pt_id, {"authorized_users": sorted(set(members) | {uid})})
+        return
+    roles = {r["name"]: r["id"] for r in dd.list("roles/")}
+    if not [m for m in dd.list("product_type_members/", user=uid, product_type=pt_id)
+            if m["user"] == uid and m["product_type"] == pt_id]:
+        dd.post_json("product_type_members/",
+                     {"user": uid, "product_type": pt_id, "role": roles["Reader"]})
+
+
+def revoke_product_type(dd: Dd, uid: int, pt_id: int) -> None:
+    if is_v3(dd):
+        members = dd.get_json("product_types/%d/" % pt_id)["authorized_users"]
+        if uid in members:
+            dd.patch("product_types/%d/" % pt_id,
+                     {"authorized_users": sorted(set(members) - {uid})})
+        return
+    for m in dd.list("product_type_members/", user=uid, product_type=pt_id):
+        if m["user"] == uid and m["product_type"] == pt_id:
+            dd.call("DELETE", "product_type_members/%d/" % m["id"], ok=(404,))
 
 
 def settings() -> Settings:

@@ -20,7 +20,8 @@ TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v triv
 DDCOMPOSE   := docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo
 DD_SERVICES := dd-postgres dd-redis dd-initializer dd-uwsgi dd-celerybeat dd-celeryworker defectdojo-nginx
 
-TESTPY   := docker run --rm --network repo-scan-dashboard_default --env-file .env -e PYTHONPATH=/src/airflow/dags -v $(CURDIR):/src -w /src python:3.12-slim
+DD_NETWORK ?= repo-scan-dashboard_default
+TESTPY   := docker run --rm --network $(DD_NETWORK) --env-file .env -e PYTHONPATH=/src/airflow/dags -v $(CURDIR):/src -w /src python:3.12-slim
 
 .env:
 	cp .env.example .env

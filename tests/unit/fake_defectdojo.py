@@ -1,4 +1,4 @@
-"""In-process fake DefectDojo 2.40 API (stdlib http.server in a thread)."""
+"""In-process fake DefectDojo 2.40 / 3.x API (stdlib http.server in a thread)."""
 from __future__ import annotations
 
 import json
@@ -25,6 +25,10 @@ class FakeDD:
         self.global_role = {"id": 1, "user": 2, "group": None, "role": 5}
         self.status_on_user_profile = None
         self.is_superuser = False  # /api/v2/user_profile/ user.is_superuser
+        self.is_staff = False      # /api/v2/user_profile/ user.is_staff
+        # 3.x: no roles; the profile holds only `user` and `user_contact_info`.
+        self.v3 = False
+        self.profile_override = None  # if set, served instead of the profile
         self.requests = []       # [{"method", "path", "query", "headers", "body"}]
         self.pages_served = 0
         self._lock = threading.Lock()
@@ -98,12 +102,17 @@ class FakeDD:
                 if parts.path == "/api/v2/user_profile/":
                     if fake.status_on_user_profile is not None:
                         return self._send(fake.status_on_user_profile, {"detail": "boom"})
+                    if fake.profile_override is not None:
+                        return self._send(200, fake.profile_override)
                     profile = {"user": {"id": 2, "username": "dd_sync",
-                                        "is_superuser": fake.is_superuser},
-                               "user_contact_info": None, "dojo_group_member": [],
-                               "product_type_member": [], "product_member": []}
-                    if fake.global_role != "absent":
-                        profile["global_role"] = fake.global_role
+                                        "is_superuser": fake.is_superuser,
+                                        "is_staff": fake.is_staff},
+                               "user_contact_info": None}
+                    if not fake.v3:
+                        profile.update({"dojo_group_member": [], "product_type_member": [],
+                                        "product_member": []})
+                        if fake.global_role != "absent":
+                            profile["global_role"] = fake.global_role
                     return self._send(200, profile)
                 if parts.path == "/api/v2/products/":
                     return self._page(parts.path, q, list(fake.products))
