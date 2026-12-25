@@ -27,7 +27,8 @@ DefectDojo. Built on:
 | Valkey | 8 (alpine) | Cache (Redis-compatible, BSD licence) |
 
 DefectDojo vocabulary used below (the same in 2.40 and 3.x): **Product Type** = product suite,
-**Product** = product, **Engagement** = repo, **Test type** = defect type.
+**Product** = one repo of a suite, named `<suite>:<repo>`, **Engagement** = the repo's source system (`gitlab`, `azure`),
+**Test type** = defect type. (An earlier layout, Product = product and Engagement = repo, is still read: §5 "DefectDojo sync".)
 
 **The core requirement:** the company has **5 divisions**. Each person may only
 see scan results for the **product suites owned by their division**. A security
@@ -114,7 +115,7 @@ Repository layout (the same files are inside the Superset image under `/app/docs
 AGENTS.md                         this file
 README.md                         human quick start
 docs/MANUAL_SETUP.md              step-by-step manual setup of roles + RLS in the web UI
-docs/REPO_SOURCE.md               flow diagrams and screenshots of the repo source (gitlab: / azure: Engagement names)
+docs/REPO_SOURCE.md               flow diagrams and screenshots of the repo source (Engagements gitlab / azure)
 docs/presentation/                leadership briefing: PowerPoint deck, the brief to recreate it, two screenshots (synthetic data)
 docker-compose.yml                full stack
 .env.example                      every setting; copy to .env
@@ -355,13 +356,29 @@ The table `security.defectdojo_findings` gets a column `source` and the view exp
 2. `make rbac-prod` (or, without the script, the dataset's **Sync columns from source** plus the steps in
    `docs/MANUAL_SETUP.md`): the dataset picks up the column, the dashboard gets the Source filter and column.
 3. Copy the new `airflow/dags/` into the Airflow DAG folder.
-4. Name every repo (Engagement) `gitlab:<repo>` or `azure:<repo>` (§5 "DefectDojo sync"): rename the existing
-   Engagements in DefectDojo and change the import pipelines' `engagement_name`. The next full sync fills `source`
-   (and the new `repo` names) for every finding; a rename does not reach the 15-minute sync.
+4. Give every repo its source system (§5 "DefectDojo sync": the Engagement `gitlab` or `azure` in a Product
+   `<suite>:<repo>`, or the earlier Engagement names `gitlab:<repo>` / `azure:<repo>`): rename in DefectDojo and change
+   the import pipelines to the same names. The next full sync fills `source` (and the new `repo` names) for every
+   finding; a rename does not reach the 15-minute sync.
 
 The order of 1 and 3 is not critical: the old DAG writes to the new table (`source` defaults to `''`), and the new
 DAG writes to an unmigrated table without error, because ClickHouse 25.8 skips unknown JSON fields by default
 (`input_format_skip_unknown_fields = 1`); `source` is then lost until `make migrate` and the next full sync.
+
+### Upgrade to the release with the `<suite>:<repo>` layout
+
+The sync now also reads Product = `<suite>:<repo>` with the Engagement = source system (§5 "DefectDojo sync"). No
+migration, no new variable, no `make rbac-prod`: the table, the view and the dashboard are unchanged.
+
+- **Copy the new `airflow/dags/` into the Airflow DAG folder before the pipelines use the new names.** The older sync
+  shows such a repo as `gitlab` (the Engagement name) with an empty source.
+- Data in the earlier layout (Engagements `gitlab:<repo>`) is read as before, also next to the new layout in the same
+  DefectDojo. Converting it is optional (§5 "DefectDojo sync", "Existing repos").
+- **Test machines:** `make defectdojo-seed` now creates the new layout and **stops** on a DefectDojo that holds an
+  earlier seed's Products (`this DefectDojo holds demo data of an earlier seed layout`), because seeding next to them
+  would double the findings. Either keep that DefectDojo as it is and do not reseed, or start an empty one:
+  `make defectdojo-down`, `docker volume rm repo-scan-dashboard_dd36_postgres repo-scan-dashboard_dd36_media`
+  (this deletes the test DefectDojo's data), then `make defectdojo-up defectdojo-seed sync-full`.
 
 ### Upgrade from v6.1.0-r1 / v6.1.0-r2 (their ClickHouse volume cannot be reused)
 
@@ -424,37 +441,58 @@ give the user their `Div_*` role **and** the suite role.
 Nothing writes to ClickHouse directly any more: all findings come from DefectDojo.
 The sync is the only writer of `security.defectdojo_findings` (user `dd_sync`).
 
-**Layout in DefectDojo the sync expects:** Product Type (= product suite) → Product → Engagement (= repo) →
-Test (type = defect type) → Finding. Division is **not** in DefectDojo: it is looked up from the product suite
-in `security.product_suites`.
+**Layout in DefectDojo the sync expects:** Product Type (= product suite) → Product (= one repo, named
+`<suite>:<repo>`) → Engagement (= the source system, `gitlab` or `azure`) → Test (type = defect type) → Finding.
+Division is **not** in DefectDojo: it is looked up from the product suite in `security.product_suites`.
 
-**Repo source (`source` column).** Which system a repo lives in comes from the **Engagement name's prefix**:
-name every Engagement `gitlab:<repo>` or `azure:<repo>` (with the import API: `engagement_name=gitlab:billing-api`).
-The same repo name can exist in GitLab and in Azure DevOps; the prefix keeps them two Engagements (DefectDojo
-finds the Engagement by name within a Product, so two same-named repos would otherwise share one, and their
-findings and false-positive decisions would mix). If one Product holds one repo, prefix the **Product** name too
-(`gitlab:billing-api`): Product names are unique across DefectDojo. If a name can repeat inside one source
-system (two GitLab groups, two Azure DevOps projects), use the path: `gitlab:<group>/<repo>`, `azure:<project>/<repo>`.
+**Repo and source (`repo`, `source` columns).** One Product per repo, for example `gateway:billing-api` in the Product
+Type `gateway`. Each source system that holds the repo is one Engagement of that Product, named after the system:
+
+| Product name | Engagement name | `repo` | `source` |
+|---|---|---|---|
+| `gateway:billing-api` | `gitlab` | `billing-api` | `gitlab` |
+| `gateway:billing-api` | `azure` or `azure-devops` | `billing-api` | `azure-devops` |
+| any | anything else | the Engagement name | see "Earlier layout" below |
+
+- The Engagement name is compared whole; case and spaces around it are ignored. Only the names in the table count
+  (`SOURCE_PREFIXES` in `airflow/dags/dd_sync/transform.py`; add a line there for another system). A typo such as
+  `gitlb` is read the earlier way: the dashboard shows a repo called `gitlb` with an empty source.
+- `repo` is the Product name after the **first** colon (`gateway:group/billing-api` → `group/billing-api`); a Product
+  name without a colon, or with nothing after it, is used whole. The `product` column keeps the full Product name.
+- **The suite in the Product name is only a label.** Suite and division always come from the Product Type. Product
+  names are unique across DefectDojo, so the suite in front lets two suites have a repo of the same name. After moving
+  a Product to another Product Type, rename it too.
+- The same repo in GitLab and in Azure DevOps is two Engagements of one Product: same `repo`, two `source` values,
+  and findings and false-positive decisions that never mix.
+- **Duplicates: set `deduplication_on_engagement=true`.** By default DefectDojo looks for duplicates in the whole
+  Product, and the sync removes duplicates from the dashboard: a finding that exists in both source systems would be
+  shown for one of them only. With the setting, DefectDojo compares inside the Engagement only
+  (read in the source: `dojo/finding/deduplication.py` in 3.6.201, `dojo/utils.py` in 2.40.3; no test here imports the
+  same report twice). The
+  import API stores it when it creates the Engagement; on an existing one set it on Edit Engagement or with
+  `PATCH /api/v2/engagements/<id>/` and `{"deduplication_on_engagement": true}`.
+- **Renaming a Product or an Engagement does not move `last_status_update`**, so the incremental sync does not pick
+  it up; the next full sync (daily) rewrites every row.
+- The finding API does not return the Engagement's `source_code_management_uri`, so that field cannot be used; set
+  it to the repo URL anyway, for people reading DefectDojo.
+- The dashboard shows `source` in "Findings to review" and "Top repositories (open)" and has a **Source** filter. The
+  demo seed creates this layout, with one Engagement (`gitlab` or `azure`, fixed per repo) in every Product. Flow
+  diagrams and screenshots: `docs/REPO_SOURCE.md`.
+
+**Earlier layout (still read).** Product = product, Engagement = repo. Every Engagement whose name is not a source
+system is read this way: `repo` is the Engagement name, and `source` comes from its prefix (case-insensitive):
 
 | Engagement name | `source` |
 |---|---|
 | `gitlab:...` | `gitlab` |
 | `azure:...` or `azure-devops:...` | `azure-devops` |
-| no prefix, or another prefix | the finding's `scm:<name>` tag (below), else `''` |
+| no prefix, or another prefix | the finding's `scm:<name>` tag, else `''` |
 
-The prefix is case-insensitive. Only the prefixes in the table count (`SOURCE_PREFIXES` in
-`airflow/dags/dd_sync/transform.py`; add a line there for another system), so a typo such as `gitlb:` gives an empty
-source instead of a new one. `repo` keeps the full name with the prefix. **Fallback** for repos not yet renamed: a
-finding tag `scm:<name>` (set at import with `tags=scm:gitlab` and `apply_tags_to_findings=true`), lower-cased;
-several different ones are sorted and comma-joined (`azure-devops,gitlab`) so the conflict is visible. The
-dashboard shows `source` in "Findings to review" and "Top repositories (open)" and has a **Source** filter.
-**Renaming an Engagement (or changing a tag) does not move `last_status_update`**, so the incremental sync does not
-pick it up; the next full sync (daily) rewrites every row. The finding API does not return the Engagement's
-`source_code_management_uri`, so that field cannot be used; set it to the repo URL anyway, for people reading
-DefectDojo. The demo seed names every repo `gitlab:<repo>` or `azure:<repo>`, fixed per repo, and renames
-Engagements seeded by an older version in place. Flow diagrams and screenshots: `docs/REPO_SOURCE.md`.
+The tag is set at import with `tags=scm:gitlab` and `apply_tags_to_findings=true`; it is lower-cased, and several
+different ones are sorted and comma-joined (`azure-devops,gitlab`) so the conflict is visible. Both layouts can live in
+one DefectDojo.
 
-**Import from a pipeline.** The import API is unchanged; only `engagement_name` carries the prefix. Use
+**Import from a pipeline.** `product_name` is `<suite>:<repo>` and `engagement_name` the source system. Use
 `reimport-scan` for pipelines that run on every build (it updates the same Test and closes findings that are gone;
 `import-scan` adds a new Test each run). `auto_create_context=true` creates the Product Type, Product and Engagement
 on the first run. `product_type_name` must equal a `product_suite` in `security.product_suites` (otherwise only
@@ -463,7 +501,7 @@ created; later imports do not change it. The fields are the same in DefectDojo 2
 (`dojo/api_v2/serializers.py`, `dojo/importers/auto_create_context.py`).
 
 GitLab CI (`CI_PROJECT_NAME`, `CI_PROJECT_URL` are GitLab's predefined variables; for the path form use
-`gitlab:$CI_PROJECT_PATH`):
+`gateway:$CI_PROJECT_PATH`):
 
 ```yaml
 defectdojo-upload:
@@ -474,8 +512,9 @@ defectdojo-upload:
       -F scan_type="Trivy Scan"
       -F file=@trivy.json
       -F product_type_name="gateway"
-      -F product_name="payments-api"
-      -F engagement_name="gitlab:$CI_PROJECT_NAME"
+      -F product_name="gateway:$CI_PROJECT_NAME"
+      -F engagement_name="gitlab"
+      -F deduplication_on_engagement=true
       -F source_code_management_uri="$CI_PROJECT_URL"
       -F auto_create_context=true
 ```
@@ -490,19 +529,22 @@ Azure DevOps Pipelines (`Build.Repository.Name`, `Build.Repository.Uri` are pred
       -F scan_type="Trivy Scan" \
       -F file=@trivy.json \
       -F product_type_name="gateway" \
-      -F product_name="payments-api" \
-      -F engagement_name="azure:$(Build.Repository.Name)" \
+      -F product_name="gateway:$(Build.Repository.Name)" \
+      -F engagement_name="azure" \
+      -F deduplication_on_engagement=true \
       -F source_code_management_uri="$(Build.Repository.Uri)" \
       -F auto_create_context=true
 ```
 
-- **Keep the name identical on every run.** DefectDojo finds the Engagement by its exact name (case-sensitive):
-  `GitLab:payments-api` and `gitlab:payments-api` are two Engagements (both get `source = gitlab`), and a typo such as
-  `gitlb:payments-api` creates a new Engagement with an empty source.
-- **Existing repos: rename first, then change the pipeline.** Rename the Engagement in DefectDojo (Edit Engagement →
-  Name, or `PATCH /api/v2/engagements/<id>/` with `{"name": "gitlab:payments-api"}`), then set the pipeline's
-  `engagement_name` to the same value, then run a full sync. Changing the pipeline first makes the next run create a
-  second, empty Engagement next to the old one.
+- **Keep the names identical on every run.** DefectDojo finds the Product and the Engagement by their exact names
+  (case-sensitive): `GitLab` and `gitlab` are two Engagements (both get `source = gitlab`), and a typo such as `gitlb`
+  creates a new Engagement, shown as a repo `gitlb` with an empty source.
+- **Existing repos in the earlier layout: converting is optional, and rename first.** For a Product that holds one
+  repo: rename the Product to `<suite>:<repo>` and its Engagement to `gitlab` or `azure` (Edit, or `PATCH
+  /api/v2/products/<id>/` and `/api/v2/engagements/<id>/` with `{"name": "..."}`), set `deduplication_on_engagement`
+  on the Engagement, then give the pipeline the same `product_name` and `engagement_name`, then run a full sync.
+  Changing the pipeline first makes the next run create a second, empty Product next to the old one. A Product that
+  holds several repos needs one new Product per repo; import each repo into its own.
 
 **Behaviour (from the code, `airflow/dags/dd_sync/sync.py`):**
 
@@ -582,7 +624,8 @@ make keycloak-up    # optional: sign in to DefectDojo with Keycloak (UI port KEY
 containers populate the new shared media volume, `failed to mkdir ... file exists`), then waits for the `dd-initializer` container to exit 0, then for the API (up to 900 s; the
 first start takes several minutes). The DefectDojo images are **amd64-only**: slow under emulation on Apple
 Silicon. `make airflow-demo` waits up to 300 s (`AIRFLOW_WAIT`) for the health body (see "The Airflow sandbox" below). `defectdojo-seed` creates 13 Product Types
-(`legacy-tools` deliberately unmapped), ~2,000 findings and the users `dd_sync` (staff), `payments_manager`
+(`legacy-tools` deliberately unmapped), one Product per repo (`<suite>:<repo>`, each with the Engagement `gitlab` or
+`azure`), ~2,000 findings and the users `dd_sync` (staff), `payments_manager`
 (authorized user of gateway/billing/fraud) and `retail_manager` (of storefront/loyalty). On a DefectDojo 2.40 the same
 script gives `dd_sync` global Reader and the managers the Writer role on those Product Types. DefectDojo UI port is
 `DD_PORT` (default **8080**; if busy, set `DD_PORT=8081` **and** `DD_PUBLIC_URL=http://localhost:8081` in `.env`,
@@ -961,8 +1004,8 @@ ClickHouse volumes cannot be opened by 25.8 (tested): see §5 "Upgrade from v6.1
 ### Accepted risk: HTML in the "Findings to review" table
 
 The table renders HTML (`allow_render_html`) so that `finding_link` is a clickable link. The setting applies to
-**every** column of the table, not only the link: `title`, `product` (Product name), `repo` (Engagement name),
-`source` (fixed values from the Engagement name prefix, or a finding tag) and `defect_type` (Test type name) are
+**every** column of the table, not only the link: `title`, `product` (Product name), `repo` (from the Product or the Engagement name),
+`source` (fixed values from the Engagement name, or a finding tag) and `defect_type` (Test type name) are
 text that DefectDojo users with **Writer** rights (2.40), or every member of the Product Type (3.x), or scanner reports
 they import control. Superset sanitises the cell HTML: scripts and event handlers (`onclick`, `onerror`, ...) are
 removed, but `<a href>` links and `<img src>` images survive. So someone who can edit a Product, Engagement or
@@ -1132,9 +1175,12 @@ are unchanged.
 | Sandbox Airflow is still 2.10 although the hardened image was loaded | an old `.env` sets `AIRFLOW_IMAGE=apache/airflow:2.10.5`; delete the line (§5 "Inside the air gap") |
 | `make airflow-demo` tries to build `docker/airflow` or fails to pull | `AIRFLOW_IMAGE` (or `IMAGE_REGISTRY` / `IMAGE_TAG`) names an image that is neither local nor pullable; compose then builds `docker/airflow` under that name, which fails offline. Load `airgap-airflow-amd64.tar.gz` or fix the name |
 | Airflow warns that connection type `http` is unknown / stored as `generic` | the slim image has no HTTP provider; harmless for the DAG (§5 "The Airflow sandbox") |
-| Source column or filter is empty for a repo | (1) the Engagement name has no prefix, or one not in the table of §5 "DefectDojo sync" (a typo such as `gitlb:`), and its findings have no `scm:<name>` tag: rename it `gitlab:<repo>` / `azure:<repo>`; (2) it was renamed (or tagged) after the finding was synced: a rename does not move `last_status_update`, so wait for the daily full sync or run `make sync-full`; (3) `make migrate` was not run: the column is missing (§5 "Upgrade to the release with the `source` column") |
-| Source shows two names, e.g. `azure-devops,gitlab` | the Engagement has no name prefix and the finding carries two different `scm:` tags; rename the Engagement with its prefix (or remove the wrong tag), then a full sync |
-| GitLab and Azure DevOps findings of a same-named repo are mixed in one repo | both imports used the same `engagement_name` (and Product): name them `gitlab:<repo>` / `azure:<repo>` (§5 "DefectDojo sync"). Findings already imported into the shared Engagement stay there; re-import each source into its own Engagement and close or delete the mixed one |
+| Source column or filter is empty for a repo, or a repo is called `gitlb`, `main`, ... | (1) the Engagement is not named after a source system (§5 "DefectDojo sync": `gitlab`, `azure`, `azure-devops`; a typo such as `gitlb`), so it is read the earlier way: the Engagement name becomes the repo, and the source is empty unless the name has a `gitlab:` / `azure:` prefix or the finding a `scm:<name>` tag. Rename the Engagement; (2) it was renamed (or tagged) after the finding was synced: a rename does not move `last_status_update`, so wait for the daily full sync or run `make sync-full`; (3) the Airflow DAG folder still has the older `airflow/dags/`: it shows the repo as `gitlab` with an empty source; (4) `make migrate` was not run: the column is missing (§5 "Upgrade to the release with the `source` column") |
+| Repo shows the suite in front (`gateway:billing-api`) or the whole Product name | the Product's Engagement is not named after a source system (see the row above), or the Product name has no colon or nothing after it. `repo` is the Product name after the first colon only when the Engagement is `gitlab` / `azure` / `azure-devops` |
+| A finding that exists in GitLab and in Azure DevOps shows for one source only | DefectDojo marked the other one as a duplicate (it compares across the whole Product), and the sync removes duplicates. Set `deduplication_on_engagement` on both Engagements (§5 "DefectDojo sync"); findings already marked stay duplicates until you reset them in DefectDojo |
+| Source shows two names, e.g. `azure-devops,gitlab` | earlier layout: the Engagement has no name prefix and the finding carries two different `scm:` tags; rename the Engagement (or remove the wrong tag), then a full sync |
+| GitLab and Azure DevOps findings of a same-named repo are mixed in one repo | both imports used the same `engagement_name` (and Product): use `gitlab` and `azure` (§5 "DefectDojo sync"). Findings already imported into the shared Engagement stay there; re-import each source into its own Engagement and close or delete the mixed one |
+| `make defectdojo-seed` stops with `this DefectDojo holds demo data of an earlier seed layout` | the test DefectDojo was seeded before the `<suite>:<repo>` layout. Keep it and do not reseed, or start an empty one (§5 "Upgrade to the release with the `<suite>:<repo>` layout") |
 | Dashboard link opens the wrong host or an unreachable one | `DD_PUBLIC_URL` / Airflow Variable `defectdojo_public_url` is wrong. Fix it and run a full sync: `finding_url` is rebuilt only for rows the sync writes, and a full run writes all of them |
 | DefectDojo shows 403 "you don't have permission" after clicking a link | the manager's DefectDojo account has no access to that Product Type. 2.40: give it a role there (Writer is needed to mark false positive). 3.x: add it to the Product Type's authorized users, or, for a Keycloak account, to the right group (§5 "Keycloak sign-in for DefectDojo"). DefectDojo permissions are separate from Superset's: align them |
 | "Findings to review" shows `Unknown expression identifier` | Superset 6.1 raw-mode tables do not expand calculated columns on ClickHouse (it rewrites `` `col` `` to `"col"`); the chart is built in **aggregate** mode by `setup_rbac.py`. Rerun `make rbac` |

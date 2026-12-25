@@ -85,6 +85,26 @@ def test_seed_counts(admin):
     assert found_by == TEST_TYPES
 
 
+def test_seed_layout(admin):
+    """One Product per repo, named `<suite>:<repo>`; its Engagement is the source system."""
+    types = {t["id"]: t["name"] for t in all_results(admin, "/api/v2/product_types/")
+             if t["name"] in SUITES}
+    products = {p["id"]: p for p in all_results(admin, "/api/v2/products/")
+                if p["prod_type"] in types and "e2e-throwaway" not in p["name"]}
+    assert products
+    bad = [p["name"] for p in products.values()
+           if not p["name"].startswith(types[p["prod_type"]] + ":")]
+    assert not bad, bad[:5]
+    per_product = {}
+    for e in all_results(admin, "/api/v2/engagements/"):
+        if e["product"] in products:
+            per_product.setdefault(e["product"], []).append(e["name"])
+    assert set(per_product) == set(products)
+    assert {tuple(names) for names in per_product.values()} == {("gitlab",), ("azure",)}
+    assert all(e["deduplication_on_engagement"] for e in all_results(admin, "/api/v2/engagements/")
+               if e["product"] in products)
+
+
 def test_seed_idempotent(admin):
     before = counts(admin)
     assert before["findings"] > 0, "DefectDojo is not seeded yet (run make defectdojo-seed)"

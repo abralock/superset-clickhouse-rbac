@@ -6,8 +6,8 @@ from datetime import datetime, timezone
 import pytest
 
 from dd_sync.config import Settings
-from dd_sync.transform import (derive_status, name_source, parse_ts, repo_source, scm_source,
-                               to_row, tombstone_row)
+from dd_sync.transform import (derive_status, engagement_source, name_source, parse_ts,
+                               repo_and_source, repo_source, scm_source, to_row, tombstone_row)
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "..", "fixtures", "finding_open.json")
 SYNCED = datetime(2026, 12, 11, 5, 30, 12, 345678, tzinfo=timezone.utc)
@@ -137,6 +137,57 @@ def test_to_row_source():
     f["related_fields"]["test"]["engagement"]["name"] = "gitlab:payments-api"
     r = row(f)
     assert (r["source"], r["repo"]) == ("gitlab", "gitlab:payments-api")  # repo keeps the prefix
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("gitlab", "gitlab"),
+        ("azure", "azure-devops"),
+        ("azure-devops", "azure-devops"),
+        (" GitLab ", "gitlab"),
+        ("AZURE", "azure-devops"),
+        ("gitlab:billing-api", ""),  # the earlier layout: a prefix, not the whole name
+        ("gitlb", ""),
+        ("github", ""),
+        ("gitlab ci", ""),
+        ("", ""),
+        (None, ""),
+    ],
+)
+def test_engagement_source(name, expected):
+    assert engagement_source(name) == expected
+
+
+@pytest.mark.parametrize(
+    "product,engagement,tags,expected",
+    [
+        # Product = <suite>:<repo>, Engagement = the source system
+        ("gateway:billing-api", "gitlab", None, ("billing-api", "gitlab")),
+        ("gateway:billing-api", "Azure", None, ("billing-api", "azure-devops")),
+        ("gateway:billing-api", "gitlab", ["scm:azure-devops"], ("billing-api", "gitlab")),
+        ("gateway:group/billing:api", "gitlab", None, ("group/billing:api", "gitlab")),  # first colon
+        ("gateway: billing-api ", "gitlab", None, ("billing-api", "gitlab")),
+        ("billing-api", "gitlab", None, ("billing-api", "gitlab")),  # no colon: the whole name
+        ("gateway:", "gitlab", None, ("gateway:", "gitlab")),  # nothing after it: the whole name
+        # Engagement is not a source system: the earlier layout, Engagement = repo
+        ("Gateway Core", "gitlab:billing-api", None, ("gitlab:billing-api", "gitlab")),
+        ("Gateway Core", "billing-api", ["scm:gitlab"], ("billing-api", "gitlab")),
+        ("gateway:billing-api", "gitlb", None, ("gitlb", "")),  # a typo stays visible
+    ],
+)
+def test_repo_and_source(product, engagement, tags, expected):
+    assert repo_and_source(product, engagement, tags) == expected
+
+
+def test_to_row_suite_repo_layout():
+    f = finding()
+    engagement = f["related_fields"]["test"]["engagement"]
+    engagement["name"] = "gitlab"
+    engagement["product"]["name"] = "gateway:billing-api"
+    r = row(f)
+    assert (r["product_suite"], r["product"], r["repo"], r["source"]) == \
+        ("gateway", "gateway:billing-api", "billing-api", "gitlab")
 
 
 def test_duplicate_becomes_tombstone_row():

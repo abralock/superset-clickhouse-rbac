@@ -40,9 +40,11 @@ def derive_status(f: dict) -> str:
     return "inactive"
 
 
-# Engagement (repo) name prefix -> source system. Repos are named `<prefix>:<repo>`
-# (`gitlab:billing-api`, `azure:billing-api`), so the same repo name in two source systems
-# stays two repos. Only these prefixes count; to add a system, add a line here.
+# Name -> source system. Two layouts in DefectDojo are read:
+#   Product = `<suite>:<repo>`, Engagement = the source system (`gitlab`, `azure`)
+#   Product = product, Engagement = repo with the system in front (`gitlab:billing-api`)
+# Either way the same repo name in two source systems stays two Engagements. Only these
+# names count; to add a system, add a line here.
 SOURCE_PREFIXES = {"gitlab": "gitlab", "azure": "azure-devops", "azure-devops": "azure-devops"}
 SCM_TAG_PREFIX = "scm:"
 
@@ -76,6 +78,27 @@ def repo_source(engagement_name, tags) -> str:
     return name_source(engagement_name) or scm_source(tags)
 
 
+def engagement_source(name) -> str:
+    """Source system when the Engagement itself is named after one (`gitlab`, ` Azure `), else ''."""
+    return SOURCE_PREFIXES.get(str(name or "").strip().lower(), "")
+
+
+def repo_and_source(product_name, engagement_name, tags):
+    """The `repo` and `source` columns.
+
+    Engagement named after a source system: the Product is `<suite>:<repo>`, so the repo is
+    what follows the first colon (the whole Product name if nothing does).
+    Any other Engagement name is the earlier layout: the Engagement is the repo, and the
+    source is its name prefix or the scm tag. A typo (`gitlb`) therefore shows up as a repo
+    called `gitlb` with an empty source.
+    """
+    source = engagement_source(engagement_name)
+    if not source:
+        return engagement_name, repo_source(engagement_name, tags)
+    tail = str(product_name or "").partition(":")[2].strip()
+    return tail or product_name, source
+
+
 def to_row(f: dict, division_map: Dict[str, str], public_url: str, synced_at: datetime) -> dict:
     test = f["related_fields"]["test"]
     engagement = test["engagement"]
@@ -83,14 +106,15 @@ def to_row(f: dict, division_map: Dict[str, str], public_url: str, synced_at: da
     suite = product["prod_type"]["name"]
     found = parse_ts(f["date"][:10] + "T00:00:00Z")  # date only, midnight UTC
     fid = int(f["id"])
+    repo, source = repo_and_source(product["name"], engagement["name"], f.get("tags"))
     return {
         "finding_id": fid,
         "division": division_map.get(suite, ""),
         "product_suite": suite,
         "product_id": int(product["id"]),
         "product": product["name"],
-        "repo": engagement["name"],
-        "source": repo_source(engagement["name"], f.get("tags")),
+        "repo": repo,
+        "source": source,
         "defect_type": test["test_type"]["name"],
         "title": f.get("title") or "",
         "severity": (f.get("severity") or "").lower(),

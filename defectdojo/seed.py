@@ -1,10 +1,11 @@
 """Seed a DefectDojo (2.40 or 3.x) with deterministic mock data and demo users (dev/CI only).
 
 Layout (what the sync expects):
-  Product Type = product suite -> Product -> Engagement = repo -> Test (type) -> Finding
-Every Engagement (repo) is named with its source system in front, `gitlab:<repo>` or
-`azure:<repo>` (fixed per repo), which the sync turns into the `source` column. An
-Engagement seeded by an older version without the prefix is renamed in place.
+  Product Type = product suite -> Product = `<suite>:<repo>` -> Engagement = source system
+  -> Test (type) -> Finding
+Every Product is one repo and has one Engagement, `gitlab` or `azure` (fixed per repo),
+which the sync turns into the `source` column. Data seeded by an earlier version (Product =
+product, Engagement = `gitlab:<repo>`) is not converted: the seed stops when it finds it.
 
 Idempotent: every object is looked up by name before it is created, and a Test
 that already has findings gets no new ones. Run it as often as you like.
@@ -140,29 +141,45 @@ class Api:
             raise SystemExit("%s %s: HTTP %d %s" % (method, path, r.status_code, r.text[:500]))
 
 
+SOURCES = ("gitlab", "azure")
+
+
+def source_of(product: str) -> str:
+    """The Product's Engagement name: fixed per repo, and no draw from the seed's rng."""
+    return SOURCES[zlib.crc32(product.encode("utf-8")) % len(SOURCES)]
+
+
 def plan(rng: random.Random, prefix: str):
-    """The seeded structure: [(suite, [(product, risk_acceptance, [(repo, [types])])])]."""
-    out, n_products = [], 0
+    """The seeded structure: [(suite, [(product, risk_acceptance, engagement, [types])])].
+
+    One Product per repo, named `<suite>:<repo>`; its Engagement is the source system."""
+    out, n_groups = [], 0
     for base in SUITES:
         suite = prefix + base
         products = []
         for noun in rng.sample(NOUNS, rng.randint(2, 4)):
-            ra = n_products % 2 == 1  # alternating products allow simple risk acceptance
-            n_products += 1
-            repos = [("%s-%s-repo%d" % (suite, noun, n),
-                      sorted(rng.sample(TEST_TYPES, rng.randint(1, 3))))
-                     for n in range(1, rng.randint(1, 3) + 1)]
-            products.append(("%s-%s" % (suite, noun), ra, repos))
+            ra = n_groups % 2 == 1  # alternating groups allow simple risk acceptance
+            n_groups += 1
+            for n in range(1, rng.randint(1, 3) + 1):
+                types = sorted(rng.sample(TEST_TYPES, rng.randint(1, 3)))
+                product = "%s:%s-repo%d" % (suite, noun, n)
+                products.append((product, ra, source_of(product), types))
         out.append((suite, products))
     return out
 
 
-SCM_PREFIXES = ("gitlab:", "azure:")
+def refuse_earlier_layout(api: "Api", prefix: str) -> None:
+    """Stop before creating anything if this DefectDojo holds an earlier seed's Products.
 
-
-def repo_name(repo: str) -> str:
-    """Engagement name with the source prefix: fixed per repo, and no draw from the seed's rng."""
-    return SCM_PREFIXES[zlib.crc32(repo.encode("utf-8")) % len(SCM_PREFIXES)] + repo
+    Seeding next to them would double the findings, and nothing here moves them."""
+    earlier = {"%s%s-%s" % (prefix, suite, noun) for suite in SUITES for noun in NOUNS}
+    found = sorted(p["name"] for p in api.list("products/") if p["name"] in earlier)
+    if found:
+        raise SystemExit(
+            "this DefectDojo holds demo data of an earlier seed layout (Product %r and %d more). "
+            "The seed now creates one Product per repo, named <suite>:<repo>, and does not "
+            "convert the old data. Seed an empty DefectDojo instead, or keep this one as it is "
+            "(the sync reads both layouts)." % (found[0], len(found) - 1))
 
 
 def finding_body(rng: random.Random, test_type: str, n: int) -> dict:
@@ -195,6 +212,7 @@ def finding_body(rng: random.Random, test_type: str, n: int) -> dict:
 def seed(api: Api, prefix: str, total: int) -> str:
     rng = random.Random(2026)
     layout = plan(rng, prefix)
+    refuse_earlier_layout(api, prefix)
 
     roles = api.roles()  # None on DefectDojo 3.x
     type_ids = {t["name"]: t["id"] for t in api.list("test_types/")}
@@ -209,25 +227,23 @@ def seed(api: Api, prefix: str, total: int) -> str:
         pt = api.ensure("product_types/", {"name": suite},
                         {"description": "Product suite %s (demo seed)" % suite})
         suite_ids[suite] = pt["id"]
-        for product, ra, repos in products:
+        for product, ra, engagement, types in products:
             p = api.ensure("products/", {"name": product},
                            {"prod_type": pt["id"], "enable_simple_risk_acceptance": ra,
-                            "description": "Product %s (demo seed)" % product})
+                            "description": "Repo %s (demo seed)" % product})
             n_products += 1
-            for repo, types in repos:
-                name = repo_name(repo)
-                for old in api.list("engagements/", name=repo, product=p["id"]):
-                    if old["name"] == repo:  # seeded before the prefix: rename in place
-                        api.patch("engagements/%d/" % old["id"], {"name": name})
-                e = api.ensure("engagements/", {"name": name, "product": p["id"]},
-                               {"engagement_type": "CI/CD", "status": "In Progress",
-                                "target_start": start, "target_end": end})
-                n_engagements += 1
-                for t in types:
-                    test = api.ensure("tests/", {"engagement": e["id"], "test_type": type_ids[t]},
-                                      {"title": t, "target_start": start + "T00:00:00Z",
-                                       "target_end": end + "T00:00:00Z"})
-                    tests.append((test["id"], t, p.get("enable_simple_risk_acceptance", ra)))
+            # Duplicates are looked for inside the Engagement only, as the pipelines should
+            # set it: a second source system of the same repo must not hide this one's findings.
+            e = api.ensure("engagements/", {"name": engagement, "product": p["id"]},
+                           {"engagement_type": "CI/CD", "status": "In Progress",
+                            "target_start": start, "target_end": end,
+                            "deduplication_on_engagement": True})
+            n_engagements += 1
+            for t in types:
+                test = api.ensure("tests/", {"engagement": e["id"], "test_type": type_ids[t]},
+                                  {"title": t, "target_start": start + "T00:00:00Z",
+                                   "target_end": end + "T00:00:00Z"})
+                tests.append((test["id"], t, p.get("enable_simple_risk_acceptance", ra)))
 
     # Allocate every finding to a Test first (deterministic), then post per Test.
     ra_tests = [i for i, (_, _, ra) in enumerate(tests) if ra]
