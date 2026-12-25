@@ -1,4 +1,4 @@
-"""The seeded DefectDojo 2.40.3 (make defectdojo-up defectdojo-seed) has the
+"""The seeded DefectDojo, 2.40 or 3.x (make defectdojo-up defectdojo-seed) has the
 expected shape, users and permissions. Needs the DefectDojo stack up."""
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ SUITES = {"gateway", "billing", "fraud", "storefront", "loyalty", "erp", "hr-por
           "ci-cd", "observability", "identity", "warehouse", "ml-platform", "legacy-tools"}
 TEST_TYPES = {"Trivy Scan", "Semgrep JSON Report", "Gitleaks Scan", "Checkov Scan",
               "Dependency Check Scan"}
-COUNTED = ["product_types", "products", "engagements", "tests", "findings", "users",
-           "global_roles", "product_type_members"]
+COUNTED = ["product_types", "products", "engagements", "tests", "findings", "users"]
+ROLE_COUNTED = ["global_roles", "product_type_members"]  # 2.40 only; 3.x has no roles
 
 
 def session_for(username: str, password_var: str) -> requests.Session:
@@ -47,8 +47,24 @@ def all_results(s: requests.Session, path: str, **params) -> list:
         offset += len(body["results"])
 
 
+def v3(s: requests.Session) -> bool:
+    """3.x has no roles: 404. Any other error says nothing about the version."""
+    r = s.get(API + "/api/v2/roles/", timeout=60)
+    if r.status_code == 404:
+        return True
+    r.raise_for_status()
+    return False
+
+
 def counts(s: requests.Session) -> dict:
-    return {name: get(s, "/api/v2/%s/" % name, limit=1)["count"] for name in COUNTED}
+    names = COUNTED if v3(s) else COUNTED + ROLE_COUNTED
+    out = {name: get(s, "/api/v2/%s/" % name, limit=1)["count"] for name in names}
+    if v3(s):  # membership lives on the users and the Product Types
+        users = {u["username"]: (u["is_staff"], u["id"]) for u in all_results(s, "/api/v2/users/")}
+        out["staff"] = sorted(n for n, (staff, _) in users.items() if staff)
+        out["members"] = {t["name"]: sorted(t["authorized_users"])
+                          for t in all_results(s, "/api/v2/product_types/")}
+    return out
 
 
 @pytest.fixture(scope="module")
@@ -99,12 +115,40 @@ def test_payments_manager_scoped():
 
 @pytest.mark.parametrize("username, password_var, expected", [
     (os.environ.get("DD_ADMIN_USER", "admin"), "DD_ADMIN_PASSWORD", True),  # superuser, no global role
-    (os.environ.get("DD_SYNC_USER", "dd_sync"), "DD_SYNC_PASSWORD", True),  # global Reader
+    (os.environ.get("DD_SYNC_USER", "dd_sync"), "DD_SYNC_PASSWORD", True),  # global Reader (2.40) or staff (3.x)
     ("payments_manager", "DD_DEMO_USER_PASSWORD", False),                   # product type member only
 ])
-def test_has_global_role_real_defectdojo(username, password_var, expected):
+def test_sees_everything_real_defectdojo(username, password_var, expected):
     from dd_sync.defectdojo import DefectDojoClient
     from dd_sync.http import make_session
 
     token = session_for(username, password_var).headers["Authorization"].split(" ", 1)[1]
-    assert DefectDojoClient(API, token, make_session(True)).has_global_role() is expected
+    assert DefectDojoClient(API, token, make_session(True)).sees_everything() is expected
+
+
+def test_seed_membership_v3(admin):
+    """3.x only: dd_sync is staff, the managers are members of exactly their suites, and the
+    seed keeps members it did not add (here: the admin added to one suite by hand)."""
+    if not v3(admin):
+        pytest.skip("DefectDojo 2.40: roles, not authorized_users")
+    users = {u["username"]: u for u in all_results(admin, "/api/v2/users/")}
+    assert users[os.environ["DD_SYNC_USER"]]["is_staff"] is True
+    assert users["payments_manager"]["is_staff"] is False
+    types = {t["name"]: t for t in all_results(admin, "/api/v2/product_types/")}
+    member_of = lambda name: {n for n, t in types.items() if users[name]["id"] in t["authorized_users"]}
+    assert member_of("payments_manager") == {"gateway", "billing", "fraud"}
+    assert member_of("retail_manager") == {"storefront", "loyalty"}
+
+    extra = users[os.environ["DD_ADMIN_USER"]]["id"]
+    pt = types["erp"]
+    assert extra not in pt["authorized_users"]
+    admin.patch(API + "/api/v2/product_types/%d/" % pt["id"],
+                json={"authorized_users": pt["authorized_users"] + [extra]}, timeout=60)
+    try:
+        out = subprocess.run([sys.executable, SEED], capture_output=True, text=True, timeout=1800)
+        assert out.returncode == 0, out.stderr[-2000:]
+        after = get(admin, "/api/v2/product_types/%d/" % pt["id"])["authorized_users"]
+        assert extra in after
+    finally:
+        admin.patch(API + "/api/v2/product_types/%d/" % pt["id"],
+                    json={"authorized_users": pt["authorized_users"]}, timeout=60)

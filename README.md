@@ -18,7 +18,7 @@ HIGH/CRITICAL** findings in every image, checked on every build.
 > troubleshooting. It is also inside the image at `/app/docs/AGENTS.md`.
 
 ```
- scanners ─► DefectDojo 2.40 ──► Airflow DAG (every 15 min + nightly full) ──► ClickHouse
+ scanners ─► DefectDojo ──► Airflow DAG (every 15 min + nightly full) ──► ClickHouse
                                                               security.defectdojo_findings
                                           view security.repo_scan_results  ◄─ read-only user superset_ro
                                                                    │
@@ -39,8 +39,8 @@ The four production images are amd64 + arm64. The two DefectDojo images exist fo
 | `ghcr.io/abralock/repo-scan-clickhouse` | ClickHouse 25.8 LTS, patched | `clickhouse` |
 | `ghcr.io/abralock/repo-scan-postgres` | Postgres 17 alpine, patched | `postgres` |
 | `ghcr.io/abralock/repo-scan-valkey` | Valkey 8 alpine (BSD-licensed Redis replacement), patched | `valkey` |
-| `ghcr.io/abralock/repo-scan-defectdojo` | **test only, amd64:** DefectDojo 2.40.3 (uwsgi, celery, initializer), OS + Python security upgrades | uid 1001 |
-| `ghcr.io/abralock/repo-scan-defectdojo-nginx` | **test only, amd64:** DefectDojo 2.40.3 nginx, patched | uid 1001 |
+| `ghcr.io/abralock/repo-scan-defectdojo` | **test only, amd64:** DefectDojo 3.6.201 (uwsgi, celery, initializer), OS security upgrades, optional Keycloak sign-in | uid 1001 |
+| `ghcr.io/abralock/repo-scan-defectdojo-nginx` | **test only, amd64:** DefectDojo 3.6.201 nginx, patched | uid 1001 |
 | `ghcr.io/abralock/repo-scan-airflow` | **test only:** Airflow 3.4.1 (slim, Python 3.13) running the sync DAGs, hardened | uid 50000 |
 
 ## Quick start (local)
@@ -50,14 +50,14 @@ make up migrate defectdojo-up defectdojo-seed sync-full rbac verify
 make scan     # vulnerability + secret/misconfig gate (Trivy)
 ```
 
-Until the first release publishes the two DefectDojo images, `make defectdojo-up` builds them locally (slow under amd64 emulation on Apple Silicon).
+If the DefectDojo images of your `IMAGE_TAG` are neither loaded nor pullable, `make defectdojo-up` builds them locally, which needs internet access (slow under amd64 emulation on Apple Silicon).
 Likewise, until the first release that publishes the Airflow image, `make airflow-demo` / `make build` build `docker/airflow` locally, which needs internet access.
 
 | Target | What it does |
 |---|---|
 | `make up` | start Superset, ClickHouse, Postgres, Valkey on http://localhost:8088 (builds images if needed) |
 | `make migrate` | apply the idempotent ClickHouse migration (a fresh volume already has it) |
-| `make defectdojo-up` | **test only:** DefectDojo 2.40.3 on http://localhost:8080. Waits for the initializer, then the API: the first start takes several minutes, and the images are amd64-only (slow under emulation on Apple Silicon) |
+| `make defectdojo-up` | **test only:** DefectDojo 3.6.201 on http://localhost:8080. Waits for the initializer, then the API: the first start takes several minutes, and the images are amd64-only (slow under emulation on Apple Silicon) |
 | `make defectdojo-seed` | **test only:** ~2,000 mock findings and the users `payments_manager` / `retail_manager` (idempotent) |
 | `make sync-full` | copy all findings from DefectDojo into ClickHouse (`make sync` = incremental) |
 | `make rbac` | database, dataset, roles, RLS rules, dashboard, demo users |
@@ -67,6 +67,12 @@ DefectDojo uses port 8080 by default. If it is busy, set `DD_PORT=8081` **and**
 `DD_PUBLIC_URL=http://localhost:8081` in `.env` (the dashboard links use `DD_PUBLIC_URL`).
 Optional: `make airflow-demo` runs the same sync as real Airflow DAGs on the hardened Airflow 3.4.1 image
 (http://localhost:8082, user `admin`, password `AIRFLOW_ADMIN_PASSWORD`).
+
+Optional: `make keycloak-up` starts a test Keycloak and adds **Login with Keycloak** to the DefectDojo login page. Sign in
+as `kc_payments`, `kc_retail`, `kc_admin` or `kc_nogroup` (password `KEYCLOAK_DEMO_PASSWORD`, default `demo`); the Keycloak
+group decides which Product Types the person can open. `make keycloak-down` switches it off. Open-source DefectDojo 3.x has
+no single sign-on of its own, so the image contains a small add-on for it. Settings, what to ask your Keycloak team for,
+and the limits: AGENTS.md §5 "Keycloak sign-in for DefectDojo".
 
 Admin login: `admin` / `admin`. Demo users (password `Passw0rd!`):
 
@@ -80,7 +86,7 @@ Admin login: `admin` / `admin`. Demo users (password `Passw0rd!`):
 
 Dashboard: http://localhost:8088/superset/dashboard/repo-scan-results/
 
-DefectDojo demo users (password `DD_DEMO_USER_PASSWORD`): `payments_manager` (Writer on the
+DefectDojo demo users (password `DD_DEMO_USER_PASSWORD`): `payments_manager` (may edit the
 payments product types `gateway`, `billing`, `fraud`) and `retail_manager` (retail only).
 The Superset users of the same name have the matching `Div_*` role.
 
@@ -106,7 +112,7 @@ Prerequisite: the quick start above has run.
    permissions line up with the Superset divisions.
    ![retail_manager denied](docs/images/defectdojo-demo/06-defectdojo-retail-manager-denied.png)
 
-(Screenshots were taken headless against the local demo data; the finding links point at port 8081 because
+(Screenshots were taken with DefectDojo 2.40.3, the corporate version; 3.6 looks slightly different. They are headless, against the local demo data; the finding links point at port 8081 because
 that machine's 8080 was busy.)
 
 ## How the data gets in
@@ -117,7 +123,7 @@ the DefectDojo Product Type names exactly). A suite without a mapping is stored 
 visible only to `Admin`/`Sec_Leadership`. The repo's source system comes from the Engagement name's prefix
 (`gitlab:<repo>`, `azure:<repo>`; so the same repo name in GitLab and Azure DevOps stays two repos) and shows
 as the dashboard's **Source** column and filter ([flow and screenshots](docs/REPO_SOURCE.md)). Pipeline import examples (GitLab CI, Azure DevOps), Airflow
-connections and the service user (global Reader):
+connections and the service user (global Reader on DefectDojo 2.40, staff on 3.x):
 [AGENTS.md §5](AGENTS.md#5-common-tasks).
 
 ## Access model in one paragraph
@@ -154,6 +160,10 @@ from the internal registry; leave `AIRFLOW_IMAGE` unset. Running everything at o
 Alternatively set `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` to the internal registry's DefectDojo images, or point `.env`
 at a test instance of the corporate DefectDojo and load mock data with `defectdojo/seed.py --prefix <PFX>`.
 
+**Upgrading a test machine to DefectDojo 3.6:** it starts with an empty DefectDojo on new volumes; run
+`make defectdojo-seed sync-full` again. To test against 2.40, the corporate version, use the DefectDojo images of release
+6.1.0-r7. Both are described in AGENTS.md §5 "Upgrade to the release with DefectDojo 3.6".
+
 **Upgrading a test machine from v6.1.0-r4:** its `.env` has `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` set to the upstream
 Docker Hub images, which silently override the hardened defaults. Delete or comment out both lines. Also delete an explicit `AIRFLOW_IMAGE=apache/airflow:2.10.5` (r4/r5 `.env.example`): it keeps Airflow 2.10 instead of the hardened image. Set `IMAGE_TAG` to the release whose tarballs you loaded (an old `IMAGE_TAG=6.1.0-r4` points at `repo-scan-defectdojo:6.1.0-r4`, which never existed, and compose would try to build it).
 
@@ -173,15 +183,16 @@ source code). The full list of hardening changes and their reasons is in AGENTS.
 AGENTS.md             full guide for AI assistants and operators
 docker/superset/      hardened Superset image, config, security requirements
 docker/clickhouse|postgres|valkey/   patched supporting images (non-root)
-docker/defectdojo*/   hardened DefectDojo images for the test DefectDojo (amd64)
+docker/defectdojo*/   hardened DefectDojo images for the test DefectDojo (amd64), with the Keycloak sign-in add-on
 docker/airflow/       hardened Airflow 3.4.1 image for the test Airflow (amd64 + arm64)
-tests/defectdojo/     DefectDojo unit-test runner and baseline comparison
+tests/defectdojo/     DefectDojo unit-test runner and baseline comparison, tests of the Keycloak add-on
 clickhouse/initdb/    product_suites, read-only user, demo suite mapping
 clickhouse/migrations/ idempotent DefectDojo layout (table, view, sync user)
 airflow/dags/         sync DAGs + dd_sync package (also the CLI behind make sync)
 defectdojo/seed.py    mock data for a (test) DefectDojo
-docker-compose.defectdojo.yml, docker-compose.airflow.yml   test only (DefectDojo runs the hardened images, shipped
+keycloak/             realm and group mapping of the test Keycloak
+docker-compose.defectdojo.yml, docker-compose.keycloak.yml, docker-compose.airflow.yml   test only (DefectDojo runs the hardened images, shipped
                       as airgap-defectdojo-amd64.tar.gz; the Airflow image as airgap-airflow-amd64.tar.gz)
 superset/             rbac.yaml, setup_rbac.py, verify_rls.py
-.github/workflows/    ci.yml (scan gate + e2e RLS test), defectdojo-unittests.yml, release.yml (ghcr.io + air-gap bundle)
+.github/workflows/    ci.yml (scan gate + e2e RLS test, Keycloak sign-in, sync against DefectDojo 2.40), defectdojo-unittests.yml, release.yml (ghcr.io + air-gap bundle)
 ```

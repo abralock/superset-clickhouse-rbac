@@ -7,16 +7,16 @@
 #
 # Hardening (0 fixable HIGH/CRITICAL, see AGENTS.md §8):
 #   * Debian packages upgraded to the latest security patches
-#   * vulnerable Python packages upgraded to exact pins (requirements-security.txt)
-#   * one library patch forced by the Django 5.2 upgrade (django-tagulous, below)
+#   * Keycloak add-on (keycloak/) and mozilla-django-oidc added for Keycloak sign-in (requirements-security.txt)
+#   * pip removed at the end: its vendored libraries are the only findings left
 # Upstream WORKDIR, ENTRYPOINT, CMD and entrypoint scripts are kept unchanged.
 #
 # The build fails in seconds if requirements-security.txt was reviewed for
 # another DefectDojo version, and at the end on broken dependency constraints
-# (pip check), on Django system-check errors, or if the upgraded libraries
-# would need a new migration.
+# (pip check), on Django system-check errors, or if the added library would
+# need a new migration.
 
-ARG DEFECTDOJO_VERSION=2.40.3
+ARG DEFECTDOJO_VERSION=3.6.201
 FROM defectdojo/defectdojo-django:${DEFECTDOJO_VERSION}
 ARG DEFECTDOJO_VERSION
 USER root
@@ -40,43 +40,20 @@ RUN set -eux; export DEBIAN_FRONTEND=noninteractive; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 
-# Python: security upgrades, binary wheels only (the image has no compiler).
-# /tmp/wheels is left over from the upstream build (128 wheels, including the
-# vulnerable Django 5.1.2, urllib3 1.26.18, cryptography 43.0.3 ...). Nothing
-# uses it at runtime; it is removed so the old vulnerable code is not shipped.
+# Python: the OIDC client, binary wheels only (the image has no compiler).
 RUN set -eux; \
     pip install --no-cache-dir --no-deps --only-binary=:all: --disable-pip-version-check \
         -r /tmp/requirements-security.txt; \
-    rm -rf /root/.cache /tmp/wheels /tmp/requirements-security.txt
+    rm -rf /root/.cache /tmp/requirements-security.txt
 
-# Patch forced by Django 5.2: django-tagulous 2.1.0 (DefectDojo's pin) wraps
-# django.core.serializers.python._get_model, which Django 5.2 replaced with
-# Deserializer._get_model_from_node. Unpatched, every `loaddata` fails with
-# AttributeError, including the one in migration dojo.0106_role_model, so a
-# fresh database cannot be migrated. Same fix as tagulous 2.2.0 and as the
-# tagulous fork DefectDojo 2.54 pins for its own move to Django 5.2. Each
-# replaced line is asserted, so another tagulous version fails the build here.
-RUN python - <<'EOF'
-import tagulous
-from pathlib import Path
-f = Path(tagulous.__file__).parent / "serializers" / "base.py"
-src = f.read_text()
-for old, new in [
-    ("    old_get_model = serializer._get_model\n",
-     "    old_get_model = serializer.Deserializer._get_model_from_node  # Django 5.2\n"),
-    ("    serializer._get_model = _get_model\n",
-     "    serializer.Deserializer._get_model_from_node = staticmethod(_get_model)  # Django 5.2\n"),
-]:
-    assert src.count(old) == 1, f"unexpected tagulous serializer layout in {f}; review the Django 5.2 patch"
-    src = src.replace(old, new)
-f.write_text(src)
-print("patched", f)
-EOF
+# The Keycloak add-on (sign-in is off unless DD_KEYCLOAK_ENABLED=true). The
+# checks below run with it disabled, but the app is installed, so
+# makemigrations --check covers its migration.
+COPY keycloak/dojo_keycloak /app/dojo_keycloak
+COPY keycloak/local_settings.py /app/dojo/settings/local_settings.py
 
-# Checks. The serializer line loads the tagulous serializers patched above, as
-# `loaddata` does. The settings need a secret key, an AES key and a database
-# URL to load; nothing here connects to the database. Values exist only for
-# this RUN.
+# Checks. The settings need a secret key, an AES key and a database URL to
+# load; nothing here connects to the database. Values exist only for this RUN.
 RUN set -eu; \
     pip check; \
     export PYTHONDONTWRITEBYTECODE=1 \
@@ -84,7 +61,15 @@ RUN set -eu; \
         DD_CREDENTIAL_AES_256_KEY=build-time-check-only-aes-key-00 \
         DD_DATABASE_URL=postgresql://check:check@127.0.0.1:5432/check; \
     python manage.py check; \
-    python manage.py shell -c 'from django.core import serializers; serializers.get_public_serializer_formats(); from django.core.serializers import python; python.Deserializer._get_model_from_node("dojo.role")'; \
     python manage.py makemigrations --check --dry-run
+
+# Remove pip (keep this the last RUN). Five findings of the stock image sit in
+# libraries vendored inside pip, not in anything DefectDojo imports: msgpack
+# (CVE-2026-114613, GHSA-6v7p-g79w-8964), setuptools (CVE-2025-47273) and
+# urllib3 (CVE-2026-97687, CVE-2026-97689). Nothing needs pip at runtime. The
+# unit-test overlay (tests/defectdojo/Dockerfile.unittests) restores it with
+# ensurepip.
+RUN pip uninstall -y pip \
+    && if python -m pip --version >/dev/null 2>&1; then echo "pip is still installed"; exit 1; fi
 
 USER 1001

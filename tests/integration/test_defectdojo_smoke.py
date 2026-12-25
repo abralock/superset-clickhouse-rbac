@@ -3,7 +3,7 @@
 What a manager does after clicking a dashboard link: log in through the web form, open the
 pages, get the CSS/JS the pages reference (served by nginx from the static volume), mark a
 finding false positive through the close form. Plus a scan import, waited for until the
-imported findings are visible through the API (post-processing on the upgraded libraries),
+imported findings are visible through the API (post-processing),
 not only until the HTTP 201.
 
 Needs the DefectDojo stack up and seeded (make defectdojo-up defectdojo-seed). Targets are
@@ -31,7 +31,7 @@ MUTATES_DEFECTDOJO = True  # see conftest.py: dev/CI DefectDojo only
 BASE = os.environ["DD_API_URL"].rstrip("/")
 REPORT = Path(__file__).resolve().parents[1] / "fixtures" / "defectdojo-smoke-report.json"
 SCAN_TYPE = "Generic Findings Import"
-SUITE = "gateway"  # payments_manager is Writer on it (defectdojo/seed.py)
+SUITE = "gateway"  # payments_manager is Writer (2.40) / a member (3.x) of it (defectdojo/seed.py)
 MANAGER = "payments_manager"
 IMPORT_TIMEOUT = 120
 # DefectDojo's 500 page (dojo/templates/500.html, "Server Error") and Django's debug page.
@@ -235,9 +235,10 @@ def test_import_scan(dd, ids):
             wait_for("imported test %d and its findings deleted" % test_id, gone)
 
 
-def test_false_positive_via_ui(dd, gateway):
-    """payments_manager (Writer on gateway) marks a finding false positive with the close form."""
-    test = dd.get_json("tests/", engagement__product__prod_type=gateway, limit=1)["results"][0]
+def test_false_positive_via_ui(dd, ids):
+    """payments_manager (Writer on gateway on 2.40, member of it on 3.x) marks a finding false
+    positive with the close form."""
+    test = dd.get_json("tests/%d/" % ids["test"])  # a gateway Test (the filter names differ on 3.x)
     finding = dd.post_json("findings/", {
         "test": test["id"], "found_by": [test["test_type"]],
         "title": "SMOKE-ui throwaway %s" % uuid.uuid4().hex[:8], "severity": "Low",

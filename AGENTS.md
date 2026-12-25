@@ -20,13 +20,13 @@ DefectDojo. Built on:
 | Component | Version | Role |
 |---|---|---|
 | Apache Superset | **6.1.0** | Dashboards, login, role-based access, Row Level Security (RLS) |
-| DefectDojo | 2.40 (already running in the corporate network; test copy 2.40.3) | Source of truth for findings and their status |
+| DefectDojo | 2.40 (already running in the corporate network). The test copy is **3.6.201**, with optional Keycloak sign-in; the sync works with both | Source of truth for findings and their status |
 | Airflow | 2.10 (already running in the corporate network; the DAG file also runs on 3.x, §5 "Moving the corporate Airflow from 2.10 to 3"). The test sandbox runs our hardened 3.4.1 image | Runs the sync DAGs `defectdojo_sync_incremental` / `defectdojo_sync_full` |
 | ClickHouse | 25.8 LTS | Stores the findings: table `security.defectdojo_findings`, view `security.repo_scan_results` (the Superset dataset) |
 | PostgreSQL | 17 (alpine) | Superset's own metadata DB (users, roles, dashboards, RLS rules) |
 | Valkey | 8 (alpine) | Cache (Redis-compatible, BSD licence) |
 
-DefectDojo 2.40 vocabulary used below: **Product Type** = product suite,
+DefectDojo vocabulary used below (the same in 2.40 and 3.x): **Product Type** = product suite,
 **Product** = product, **Engagement** = repo, **Test type** = defect type.
 
 **The core requirement:** the company has **5 divisions**. Each person may only
@@ -47,7 +47,7 @@ RLS test cases pass on a migrated 4.1.1 DB).
 ## 2. Architecture and data flow
 
 ```
- scanners ─► DefectDojo 2.40 ──GET /api/v2/findings/?related_fields=true──► Airflow DAG (or `make sync`)
+ scanners ─► DefectDojo ──GET /api/v2/findings/?related_fields=true──► Airflow DAG (or `make sync`)
                                                                  │ lookup product_suite → division
                                                                  │ (security.product_suites)
                                                                  ▼   user dd_sync (INSERT)
@@ -83,8 +83,8 @@ Test only (local, CI, and a test machine inside the air gap). Two more images, u
 
 | Service | Image | Notes |
 |---|---|---|
-| `dd-uwsgi`, `dd-celeryworker`, `dd-celerybeat`, `dd-initializer` | `ghcr.io/abralock/repo-scan-defectdojo` (`DD_DJANGO_IMAGE`) | `defectdojo/defectdojo-django:2.40.3` + OS and Python security upgrades; runs as uid 1001 |
-| `defectdojo-nginx` | `ghcr.io/abralock/repo-scan-defectdojo-nginx` (`DD_NGINX_IMAGE`) | `defectdojo/defectdojo-nginx:2.40.3` + `apk upgrade` |
+| `dd-uwsgi`, `dd-celeryworker`, `dd-celerybeat`, `dd-initializer` | `ghcr.io/abralock/repo-scan-defectdojo` (`DD_DJANGO_IMAGE`) | `defectdojo/defectdojo-django:3.6.201` + OS security upgrades + the Keycloak add-on (off by default); runs as uid 1001 |
+| `defectdojo-nginx` | `ghcr.io/abralock/repo-scan-defectdojo-nginx` (`DD_NGINX_IMAGE`) | `defectdojo/defectdojo-nginx:3.6.201` + `apk upgrade` |
 
 These two images are scanned by the same gate (`make scan-defectdojo`, 0 fixable HIGH/CRITICAL, CI job
 `defectdojo-images`) but are **not** in `airgap-images-amd64.tar.gz` (that file keeps exactly the four production
@@ -92,11 +92,13 @@ images). They ship separately as `airgap-defectdojo-amd64.tar.gz` (`make save-de
 image `ghcr.io/abralock/repo-scan-airflow` (hardened Airflow 3.4.1, amd64 + arm64, §8) is the seventh image: also gated
 (`make scan-airflow`, CI job `airflow-image`), also not in `airgap-images-amd64.tar.gz`, shipped as
 `airgap-airflow-amd64.tar.gz` (`make save-airflow`). The corporate network already runs its own Airflow, so production
-never needs it. The two **compose files** are included in the deploy bundle and in `/app/docs/`:
+never needs it. The test Keycloak (`quay.io/keycloak/keycloak:26.4`) is the upstream image: not built, scanned or shipped
+by us. The three **compose files** are included in the deploy bundle and in `/app/docs/`:
 
 | Compose file | Make target | What |
 |---|---|---|
-| `docker-compose.defectdojo.yml` | `make defectdojo-up`, `defectdojo-seed`, `defectdojo-down` | DefectDojo 2.40.3 on the hardened images above (`DD_DJANGO_IMAGE`: uwsgi, celery, initializer; `DD_NGINX_IMAGE`: nginx; override only to use other copies). Its database and Celery broker run on this project's hardened `repo-scan-postgres` / `repo-scan-valkey` images. UI on `${DD_PORT:-8080}` |
+| `docker-compose.defectdojo.yml` | `make defectdojo-up`, `defectdojo-seed`, `defectdojo-down` | DefectDojo 3.6.201 on the hardened images above (`DD_DJANGO_IMAGE`: uwsgi, celery, initializer; `DD_NGINX_IMAGE`: nginx; override only to use other copies). Its database and Celery broker run on this project's hardened `repo-scan-postgres` / `repo-scan-valkey` images. UI on `${DD_PORT:-8080}` |
+| `docker-compose.keycloak.yml` | `make keycloak-up`, `test-keycloak`, `keycloak-down` | Keycloak 26.4 in development mode (`KEYCLOAK_IMAGE` overrides the image) with the realm in `keycloak/realm.json`, and Keycloak sign-in switched on in the test DefectDojo. Used on top of the file above. UI on `${KEYCLOAK_PORT:-8180}` (§5 "Keycloak sign-in for DefectDojo") |
 | `docker-compose.airflow.yml` | `make airflow-demo` (`make dag-check` does not use this file: it runs `docker run $(AIRFLOW_IMAGE)`) | Hardened Airflow 3.4.1 (`${IMAGE_REGISTRY}/repo-scan-airflow:${IMAGE_TAG}`; `AIRFLOW_IMAGE` overrides it) running `airflow standalone` with `airflow/dags` mounted and both connections and the Variable preset, UI on `${AIRFLOW_PORT:-8082}` (user `admin`, password `AIRFLOW_ADMIN_PASSWORD`) |
 
 In production you may already have Postgres / ClickHouse / a cache: point the
@@ -122,6 +124,7 @@ docker/superset/superset_config.py          Superset config (env-driven) + overr
 docker/superset/bootstrap.sh      db upgrade + create admin + superset init
 docker/{clickhouse,postgres,valkey}/Dockerfile   patched supporting images
 docker/defectdojo/                hardened DefectDojo app image (Dockerfile + requirements-security.txt, see §8); amd64
+docker/defectdojo/keycloak/       the Keycloak sign-in add-on: Django app dojo_keycloak + local_settings.py that activates it (§5)
 docker/defectdojo-nginx/Dockerfile   hardened DefectDojo nginx image; amd64
 docker/airflow/                   hardened test Airflow 3.4.1 image (Dockerfile + requirements-security.txt, see §8); amd64 + arm64
 clickhouse/initdb/01_schema.sh    product_suites + read-only user; calls the migration below (runs once on empty volume)
@@ -131,19 +134,24 @@ clickhouse/migrations/001_defectdojo.sh   idempotent: table defectdojo_findings,
 airflow/dags/defectdojo_clickhouse_sync.py   the two DAGs (thin wrappers; run on Airflow 3.4.1 and 2.10)
 airflow/dags/dd_sync/             sync logic, plain Python 3.8+ with only `requests`; no Airflow imports
                                   (also the CLI: `python -m dd_sync incremental|full`)
-defectdojo/seed.py                mock data + users in a DefectDojo (`--prefix`, `--print-mapping`)
-docker-compose.defectdojo.yml     test only: DefectDojo 2.40.3 on the hardened images
+defectdojo/seed.py                mock data + users in a DefectDojo 2.40 or 3.x (`--prefix`, `--print-mapping`)
+docker-compose.defectdojo.yml     test only: DefectDojo 3.6.201 on the hardened images
+docker-compose.keycloak.yml       test only: a Keycloak, and Keycloak sign-in in the test DefectDojo
+keycloak/                         test only: realm.json (client, groups, demo users) and groups.yaml (Keycloak group -> Product Types)
 docker-compose.airflow.yml        test only: hardened Airflow 3.4.1 (docker/airflow) with the DAGs; `AIRFLOW_IMAGE` overrides the image
 tests/unit, tests/integration     unit tests (no stack) and end-to-end tests (stack + DefectDojo); tests/integration/test_defectdojo_smoke.py
                                   is the UI smoke test of the DefectDojo images (login, static files, close form, import)
-tests/defectdojo/                 run_unittests.sh (DefectDojo's own unit tests in an image), compare_unittests.py (diff against the
-                                  baseline), decode_vcr_cassettes.py (test-only cassette fix, §8)
-tests/fixtures/defectdojo-unittest-baseline-2.40.3.txt   ids of the 192 tests that fail on the upstream image (§8)
+                                  test_keycloak_login.py: real sign-ins through the test Keycloak (`make test-keycloak`)
+tests/defectdojo/                 run_unittests.sh (DefectDojo's own unit tests in an image, extended by Dockerfile.unittests),
+                                  compare_unittests.py (diff against the baseline), run_keycloak_tests.sh + keycloak/ (add-on tests)
+tests/fixtures/defectdojo-unittest-baseline-3.6.201.txt   ids of the tests that fail on the upstream image: empty, none fails (§8)
 tests/perf/view_bench.sh          benchmark of the view at 1M/5M findings (not run in CI)
 superset/rbac.yaml                *** the access model: divisions, roles, users ***
 superset/setup_rbac.py            applies rbac.yaml to Superset (idempotent); also builds the dashboard
 superset/verify_rls.py            proves each user sees exactly the right rows
-.github/workflows/ci.yml               build + vulnerability gate + end-to-end RLS test; job `defectdojo-images` gates the two DefectDojo images, job `airflow-image` the Airflow image
+.github/workflows/ci.yml               build + vulnerability gate + end-to-end RLS test + Keycloak sign-in; job `defectdojo-images` gates the two DefectDojo images and runs
+                                  the add-on tests, `airflow-image` gates the Airflow image, `sync-defectdojo-2-40` repeats the sync and the
+                                  RLS test against DefectDojo 2.40.3 (the 6.1.0-r7 images)
 .github/workflows/defectdojo-unittests.yml   DefectDojo's unit tests on the hardened image vs the upstream baseline (§8)
 .github/workflows/release.yml     publishes seven images to ghcr.io + air-gap bundle (three image tarballs: production, DefectDojo, Airflow)
 ```
@@ -155,7 +163,7 @@ Inside the Superset image:
 | `/app/pythonpath/superset_config.py` | active config |
 | `/app/pythonpath/superset_config_override.py` | **optional, you mount it**: site settings (LDAP, CSP…) |
 | `/app/rbac/` | `rbac.yaml`, `setup_rbac.py`, `verify_rls.py` (compose mounts `./superset` over it) |
-| `/app/docs/` | copy of this repository's docs and deploy files, including `airflow/dags/` and `defectdojo/` |
+| `/app/docs/` | copy of this repository's docs and deploy files, including `airflow/dags/`, `defectdojo/` and `keycloak/` |
 | `/app/.venv/` | Superset's Python environment (use `/app/.venv/bin/python`) |
 
 Get the deploy files out of the image when you only have the image:
@@ -272,8 +280,8 @@ The production download `airgap-images-amd64.tar.gz` holds only the four product
 already runs DefectDojo and Airflow, so production never needs their images. For a **test machine** the release also
 has `airgap-defectdojo-amd64.tar.gz` (the two hardened DefectDojo images) and `airgap-airflow-amd64.tar.gz` (the hardened
 Airflow 3.4.1 image). The deploy
-bundle contains `airflow/dags/` (with its `.airflowignore`), `defectdojo/seed.py`, the tests and the two test compose
-files (`docker-compose.defectdojo.yml`, `docker-compose.airflow.yml`) (§ DefectDojo sync, "Inside the air gap").
+bundle contains `airflow/dags/` (with its `.airflowignore`), `defectdojo/seed.py`, `keycloak/`, the tests and the three test
+compose files (`docker-compose.defectdojo.yml`, `docker-compose.keycloak.yml`, `docker-compose.airflow.yml`) (§ DefectDojo sync, "Inside the air gap").
 
 ### Upgrade an existing Superset 4.1.x production instance
 
@@ -294,12 +302,48 @@ created with):
 | `CLICKHOUSE_SYNC_USER`, `CLICKHOUSE_SYNC_PASSWORD` | `make migrate` (creates the user), `make sync` | `make migrate` creates the table and view, then stops with a ClickHouse `Syntax error` at `CREATE USER` (empty user name); the sync cannot log in |
 | `DD_API_URL`, `DD_PUBLIC_URL`, `DD_API_TOKEN` (or `DD_SYNC_USER` + `DD_SYNC_PASSWORD`), `DD_VERIFY` | `make sync` / `make sync-full` (the CLI); Airflow uses its connections instead | the sync exits 1 (`KeyError: 'DD_API_URL'` or `set DD_API_TOKEN, or both DD_SYNC_USER and DD_SYNC_PASSWORD`); an empty `DD_PUBLIC_URL` makes every dashboard link use `DD_API_URL` |
 | `DD_PORT`, `DD_DB_PASSWORD`, `DD_SECRET_KEY`, `DD_CREDENTIAL_AES_256_KEY`, `DD_ADMIN_*`, `DD_DEMO_USER_PASSWORD`, `AIRFLOW_*` | test DefectDojo and Airflow only | nothing in production |
+| `KEYCLOAK_*`, `DD_KEYCLOAK_CLIENT_SECRET` | test Keycloak only | nothing: the compose file has the same defaults |
 
 **Test machines: delete `DD_DJANGO_IMAGE` and `DD_NGINX_IMAGE` from an existing `.env`.** A `.env` copied from
 v6.1.0-r4's `.env.example` sets them to the upstream Docker Hub images (`defectdojo/defectdojo-django:2.40.3`, ...).
 Compose uses them instead of the hardened defaults, **without any warning**, so the test DefectDojo would silently
 run the unhardened images. Delete or comment out both lines (current `.env.example` has them empty), unless you
 deliberately use internal-registry copies. Also set `IMAGE_TAG` to the release whose tarballs you loaded: an old `IMAGE_TAG=6.1.0-r4` points at `repo-scan-defectdojo:6.1.0-r4`, which never existed, and compose would try to build it. Check with `docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo config | grep image:`.
+
+### Upgrade to the release with DefectDojo 3.6 (test DefectDojo) and Keycloak sign-in
+
+Production (Superset, ClickHouse, the corporate DefectDojo 2.40) needs no change: no migration, no new variable. Copy the
+new `airflow/dags/` into the Airflow DAG folder; it works with 2.40 as before, and it **must** be there before the
+corporate DefectDojo moves to 3.x (the older sync looks for a global role, which 3.x does not have, so it would never
+remove findings of deleted Products).
+
+A **test machine** gets a new, empty DefectDojo 3.6.201:
+
+- Its volumes have new names (`dd36_postgres`, `dd36_media`). The 2.40 volumes are neither opened nor migrated and
+  stay on the disk. Delete them when you no longer need them:
+  `docker volume rm repo-scan-dashboard_dd_postgres repo-scan-dashboard_dd_media`.
+- Delete `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` from `.env` (see above): with a 2.40.3 image there, 2.40 would write into the
+  3.6 volumes. If that happened: `make defectdojo-down`, then
+  `docker volume rm repo-scan-dashboard_dd36_postgres repo-scan-dashboard_dd36_media`.
+- Then `make defectdojo-up defectdojo-seed sync-full`: a **full** sync, because the new DefectDojo numbers its findings
+  from 1 again.
+
+**Testing against DefectDojo 2.40.** The images of release 6.1.0-r7 (`repo-scan-defectdojo:6.1.0-r7`,
+`repo-scan-defectdojo-nginx:6.1.0-r7`, in that release's `airgap-defectdojo-amd64.tar.gz`) are 2.40.3 and run with the
+current compose file. Use a compose project of its own, so that 2.40 and 3.6 never share a volume:
+
+```bash
+make defectdojo-down down                       # frees the ports; the data stays
+export COMPOSE_PROJECT_NAME=dd240
+export DD_DJANGO_IMAGE=ghcr.io/abralock/repo-scan-defectdojo:6.1.0-r7
+export DD_NGINX_IMAGE=ghcr.io/abralock/repo-scan-defectdojo-nginx:6.1.0-r7
+make up migrate defectdojo-up defectdojo-check-worker defectdojo-seed sync-full rbac verify
+make defectdojo-down down                       # when done; the dd240_* volumes stay until you `docker volume rm` them
+unset COMPOSE_PROJECT_NAME DD_DJANGO_IMAGE DD_NGINX_IMAGE
+```
+
+Load or pull the two images first: compose would otherwise try to **build** 3.6 under the 2.40 names. CI does the same in
+the job `sync-defectdojo-2-40`. Keycloak sign-in does not exist in the 2.40 images.
 
 ### Upgrade to the release with the `source` column
 
@@ -414,7 +458,7 @@ Engagements seeded by an older version in place. Flow diagrams and screenshots: 
 `import-scan` adds a new Test each run). `auto_create_context=true` creates the Product Type, Product and Engagement
 on the first run. `product_type_name` must equal a `product_suite` in `security.product_suites` (otherwise only
 `Admin`/`Sec_Leadership` see the findings). `source_code_management_uri` is stored only when the Engagement is
-created; later imports do not change it. Fields checked against DefectDojo 2.40.3
+created; later imports do not change it. The fields are the same in DefectDojo 2.40.3 (the corporate version) and 3.6.201
 (`dojo/api_v2/serializers.py`, `dojo/importers/auto_create_context.py`).
 
 GitLab CI (`CI_PROJECT_NAME`, `CI_PROJECT_URL` are GitLab's predefined variables; for the path form use
@@ -487,12 +531,18 @@ sub-package next to the DAG file. Only the standard library and `requests` are u
 
 The CLI / `make sync` reads the same settings from `.env` (§7) instead of Airflow connections.
 
-**DefectDojo service user (required).** Create a user for the sync and give it the **global role Reader granted
-directly to the user** (User → Global role; not through a group). The API only returns what the token's user may
-see, and the sync checks `GET /api/v2/user_profile/` → `global_role` (a superuser, `user.is_superuser`, also
-counts: it sees everything). Without it: findings of Products the user
-cannot see (including **deleted Products**) are never removed, and two WARNINGs are logged (see §9). Reader on only
-some Product Types makes the API return fewer findings: the guard then fails the full run.
+**DefectDojo service user (required).** Create a local user for the sync that sees **every** Product, and give it an API
+v2 token. The API only returns what the token's user may see. What the user needs depends on the DefectDojo version:
+
+| DefectDojo | The sync user needs | Notes |
+|---|---|---|
+| 2.40 (corporate) | global role **Reader, granted directly to the user** (User → Global role; not through a group) | read-only |
+| 3.x open source (the test DefectDojo) | **staff status** (`is_staff`, set by a superuser on the user's edit page) | 3.x has no roles, and nothing read-only sees everything. The token of a staff user can also **edit and delete** everything: protect it accordingly |
+
+The sync checks this with `GET /api/v2/user_profile/`: on 2.40 the `global_role` (`is_staff` does not count there), on 3.x
+`user.is_staff`; a superuser counts on both. Without it: findings of Products the user cannot see (including **deleted
+Products**) are never removed, and two WARNINGs are logged (see §9). A user who sees only some Product Types makes the
+API return fewer findings: the guard then fails the full run.
 
 **Mapping `product_suites`** (division of each product suite; maintained by an admin with SQL, as an admin user,
 not `dd_sync`). Values must equal the DefectDojo **Product Type names exactly** (case and whitespace sensitive):
@@ -524,17 +574,20 @@ and a single server (a cluster needs `ON CLUSTER`/Replicated DDL and a redesigne
 make up migrate defectdojo-up defectdojo-check-worker defectdojo-seed sync-full rbac verify
 make sync        # incremental sync, after changing something in DefectDojo
 make airflow-demo   # optional: the real DAGs in the hardened Airflow 3.4.1 (UI port AIRFLOW_PORT, default 8082)
+make keycloak-up    # optional: sign in to DefectDojo with Keycloak (UI port KEYCLOAK_PORT, default 8180)
 ```
 
-`make defectdojo-check-worker` pings the Celery worker (`celery --app=dojo inspect ping`) and fails if none answers: the import API creates findings in the request, so only this proves the worker runs on the upgraded libraries. `make defectdojo-up` starts the services (a second time if the first start fails: Docker can race while several
+`make defectdojo-check-worker` pings the Celery worker (`celery --app=dojo inspect ping`) and fails if none answers: the import API creates findings in the request, so only this proves that the worker runs. `make defectdojo-up` starts the services (a second time if the first start fails: Docker can race while several
 containers populate the new shared media volume, `failed to mkdir ... file exists`), then waits for the `dd-initializer` container to exit 0, then for the API (up to 900 s; the
 first start takes several minutes). The DefectDojo images are **amd64-only**: slow under emulation on Apple
 Silicon. `make airflow-demo` waits up to 300 s (`AIRFLOW_WAIT`) for the health body (see "The Airflow sandbox" below). `defectdojo-seed` creates 13 Product Types
-(`legacy-tools` deliberately unmapped), ~2,000 findings and the users `dd_sync` (global Reader), `payments_manager`
-(Writer on gateway/billing/fraud) and `retail_manager` (Writer on storefront/loyalty). DefectDojo UI port is
+(`legacy-tools` deliberately unmapped), ~2,000 findings and the users `dd_sync` (staff), `payments_manager`
+(authorized user of gateway/billing/fraud) and `retail_manager` (of storefront/loyalty). On a DefectDojo 2.40 the same
+script gives `dd_sync` global Reader and the managers the Writer role on those Product Types. DefectDojo UI port is
 `DD_PORT` (default **8080**; if busy, set `DD_PORT=8081` **and** `DD_PUBLIC_URL=http://localhost:8081` in `.env`,
 because the links on the dashboard use `DD_PUBLIC_URL`; `DD_API_URL` stays `http://defectdojo-nginx:8080`, the
-in-network address). After `make reset`, if `make airflow-demo` complains about a missing network, `docker rm` the
+in-network address). `make test-integration` and `make test-keycloak` join the network `repo-scan-dashboard_default`; under
+another `COMPOSE_PROJECT_NAME` add `DD_NETWORK=<project>_default`, or they reach the wrong stack. After `make reset`, if `make airflow-demo` complains about a missing network, `docker rm` the
 stopped airflow container.
 
 **Inside the air gap, option A: the whole test setup on one test machine (recommended).** Load the hardened
@@ -548,6 +601,7 @@ gunzip -c airgap-airflow-amd64.tar.gz | docker load      # repo-scan-airflow (ha
 # .env: IMAGE_TAG = the release whose tarballs you loaded. DD_DJANGO_IMAGE, DD_NGINX_IMAGE and AIRFLOW_IMAGE stay unset.
 make up defectdojo-up defectdojo-seed sync-full rbac verify
 make airflow-demo                          # optional: the real DAGs
+# optional: make keycloak-up. The Keycloak image is in no tarball: see "Keycloak sign-in for DefectDojo", "Test Keycloak"
 ```
 
 If `IMAGE_REGISTRY` / `IMAGE_TAG` point somewhere else, the images are pulled from there; the tags in the tarballs
@@ -561,17 +615,18 @@ has `AIRFLOW_IMAGE=apache/airflow:2.10.5` (or an internal copy of it). That line
 the hardened image is never used: delete it, and set `IMAGE_TAG` to the release whose tarballs you loaded.
 
 **Alternative:** use the internal registry's copies of DefectDojo instead of the
-hardened images by setting `DD_DJANGO_IMAGE=registry.corp.example/defectdojo/defectdojo-django:2.40.3` and
-`DD_NGINX_IMAGE=registry.corp.example/defectdojo/defectdojo-nginx:2.40.3`. They must be the official
-`defectdojo/defectdojo-django` and `defectdojo/defectdojo-nginx` 2.40.x images or built `FROM` them (the compose file
-calls their `/wait-for-it.sh` and `/entrypoint-*.sh` scripts), amd64. Likewise `AIRFLOW_IMAGE` may name another
+hardened images by setting `DD_DJANGO_IMAGE=registry.corp.example/defectdojo/defectdojo-django:3.6.201` and
+`DD_NGINX_IMAGE=registry.corp.example/defectdojo/defectdojo-nginx:3.6.201`. They must be the official
+`defectdojo/defectdojo-django` and `defectdojo/defectdojo-nginx` images or built `FROM` them (the compose file
+calls their `/wait-for-it.sh` and `/entrypoint-*.sh` scripts), amd64. They have no Keycloak sign-in. For 2.40.x copies
+use a separate compose project (§5 "Testing against DefectDojo 2.40"). Likewise `AIRFLOW_IMAGE` may name another
 Airflow image, e.g. your corporate 2.10 or 3.x, which must be based on the official `apache/airflow` image (the
 compose file relies on its entrypoint and runs `airflow standalone`).
 Nothing else is pulled: DefectDojo's database and broker use `repo-scan-postgres` and `repo-scan-valkey` from the
-air-gap tarball. DefectDojo (`DD_PORT`) and Airflow (`AIRFLOW_PORT`) listen on
+air-gap tarball. DefectDojo (`DD_PORT`), Airflow (`AIRFLOW_PORT`) and the test Keycloak (`KEYCLOAK_PORT`) listen on
 `127.0.0.1` only: open them in a browser on the test machine itself, or through an SSH tunnel
 (`ssh -L 8080:localhost:8080 -L 8088:localhost:8088 <test-machine>`), so that `DD_PUBLIC_URL=http://localhost:8080`
-works for the dashboard links. `make test-unit`, `make test-integration` and `make scan` need extra
+works for the dashboard links. `make test-unit`, `make test-integration`, `make test-keycloak` and `make scan` need extra
 images (`python:3.8-slim-bookworm`, `python:3.12-slim`, `aquasec/trivy`) that are not in the bundle.
 Running the whole sandbox (Superset stack, DefectDojo and Airflow together) needs Docker memory headroom: an 8 GB
 Docker VM ran out with two stacks running at once.
@@ -591,8 +646,145 @@ make sync-full
 
 `--prefix` is prepended to every Product Type name so nothing collides with real data. Never run the seed
 against the production DefectDojo. Never run `make test-integration` against the corporate (test or production)
-DefectDojo either: `tests/integration/test_e2e_sync.py` deletes Products and removes the sync user's global role.
+DefectDojo either: `tests/integration/test_e2e_sync.py` deletes Products and takes away the sync user's access.
 The DefectDojo-mutating test modules refuse to start unless the host in `DD_API_URL` is `defectdojo-nginx`.
+
+### Keycloak sign-in for DefectDojo
+
+Open-source DefectDojo 3.x has **no built-in single sign-on** (3.0 moved it to the paid Pro edition). The image
+`repo-scan-defectdojo` therefore contains a small add-on, the Django app `dojo_keycloak`
+(`docker/defectdojo/keycloak/`, on the library `mozilla-django-oidc`). It is **off** unless `DD_KEYCLOAK_ENABLED=true`;
+without it the image behaves like plain DefectDojo, except that the add-on's two (empty) tables exist. It works only with
+this image, not with the upstream images and not with DefectDojo 2.40. The password form stays: local accounts (the
+administrator, the sync user, pipelines) go on working, also while Keycloak is down.
+
+**Settings.** Environment variables of **every** DefectDojo container that loads Django (uwsgi, celery worker, celery beat,
+initializer). If sign-in is enabled and a required value is missing, or the mapping file or the CA bundle cannot be read,
+DefectDojo refuses to start and the error (`ImproperlyConfigured`) names the variable.
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `DD_KEYCLOAK_ENABLED` | | `true` switches sign-in on; anything else leaves it off |
+| `DD_KEYCLOAK_ISSUER` | yes | realm URL as the **browser** sees it, `https://<keycloak>/realms/<realm>`. Must equal `issuer` in `<realm URL>/.well-known/openid-configuration` |
+| `DD_KEYCLOAK_INTERNAL_URL` | no | realm URL as the **DefectDojo server** reaches it, if that differs. Default: the issuer |
+| `DD_KEYCLOAK_CLIENT_ID`, `DD_KEYCLOAK_CLIENT_SECRET` | yes | the confidential client |
+| `DD_KEYCLOAK_GROUP_MAP` | yes | path of the mapping file inside the container (mount it read-only; readable for uid 1001) |
+| `DD_KEYCLOAK_CA_BUNDLE` | no | path of a PEM file with the corporate CA, if Keycloak's certificate needs it |
+| `DD_KEYCLOAK_BUTTON_TEXT` | no | default `Login with Keycloak` |
+
+**Mapping file** (example: `keycloak/groups.yaml`). It says which Keycloak group opens which Product Types:
+
+```yaml
+staff_groups: [dojo-admins]                    # is_staff: sees, edits and deletes everything
+groups:
+  dojo-payments: [gateway, billing, fraud]     # Product Type names, exact
+  dojo-retail:   [storefront, loyalty]
+```
+
+- It is read again at every sign-in; no restart is needed. Only these two keys are allowed. A leading `/` in a group name
+  is ignored, so `/dojo-payments` and `dojo-payments` are the same group. Otherwise names must be equal: with the full
+  group path on (below), a plain name matches only the top-level group, and a subgroup is written with its path:
+  `parent/child`.
+- At each sign-in the person's Product Type memberships and `is_staff` follow their groups. Memberships an administrator
+  granted by hand are never removed. `is_superuser` is never granted.
+- Removing a membership by hand does not last while one of the person's groups still gives it: the next sign-in adds it
+  again. To take a Product Type away, change the person's groups or the mapping file.
+- No matching group: the person can sign in and sees nothing. A Product Type name that does not exist is skipped with a
+  WARNING.
+- These are DefectDojo's rights only. What a person sees in Superset still depends on their Superset roles (§4): keep both
+  in line.
+
+**What to ask the Keycloak team for:**
+
+1. An OpenID Connect client: **confidential** (client authentication on), only the **standard flow**, **PKCE `S256`**, ID
+   tokens signed with **RS256** (Keycloak's default).
+2. Valid redirect URL: exactly `https://<defectdojo>/oidc/callback/` (with the slash at the end).
+3. A **Group Membership** mapper on the client: claim name `groups`, **Add to ID token** on, **Full group path** on.
+   With the full path off, the subgroup `/team-x/dojo-admins` arrives as `dojo-admins` and matches the staff group:
+   whoever may create subgroups in the realm could make themselves staff.
+4. The default client scopes `profile` and `email` (they send `preferred_username`, name and email).
+5. The client ID, the client secret and the realm URL, and the names of the groups.
+6. A network path from the **DefectDojo server itself** to Keycloak, not only from the browsers. DefectDojo asks Keycloak
+   before it sends a browser there.
+
+**Things to get right on the DefectDojo side:**
+
+- **TLS proxy in front of DefectDojo:** set `DD_SECURE_PROXY_SSL_HEADER=True`, and let the proxy set `X-Forwarded-Proto`.
+  Otherwise the redirect URL starts with `http://` and Keycloak refuses it.
+- **`DD_URL_PREFIX`** (DefectDojo below a path) must equal `url_prefix` in DefectDojo's System Settings. The redirect
+  URL is then `https://<defectdojo>/<prefix>oidc/callback/`.
+- **Clocks:** the clocks of Keycloak and of every DefectDojo host may differ by at most 30 seconds. Use NTP.
+- **An own `local_settings.py`** replaces the one in the image. It must keep these two lines, or sign-in is off and the
+  add-on's tables are missing:
+  ```python
+  from dojo_keycloak.conf import activate
+  activate(globals())
+  ```
+- **Leave `DD_DJANGO_ADMIN_ENABLED` off** (the default). Django's own admin site bypasses DefectDojo's account pages: a
+  superuser could give a Keycloak account a local password there, which would outlive every change in Keycloak.
+- Keep at least one **local** superuser for the time when Keycloak is down.
+
+**How accounts work:**
+
+- The first sign-in creates an account named after `preferred_username`, without a password, and links it to the Keycloak
+  user's permanent id (`issuer` + `sub`). Later sign-ins use only this link. A renamed Keycloak user keeps the account and
+  its DefectDojo username.
+- **`DD_KEYCLOAK_ISSUER` is part of that link, so it must be final before the first sign-in.** After a change (another host
+  name, port or realm name) nobody's link is found, and everyone who signed in before is refused with "An account named ...
+  already exists". Restore the old issuer. If only the server's way to Keycloak changes, change
+  `DD_KEYCLOAK_INTERNAL_URL` instead.
+- If an account with that username **already exists**, sign-in is **refused**. Accounts are never taken over by username
+  or email.
+- Name and email are refreshed at each sign-in. An email that belongs to another account is left unchanged (WARNING).
+- A session ends **12 hours** after sign-in, however active it is. Local logins are not affected.
+- Keycloak accounts **cannot have an API token** (tokens never expire by default and would bypass every group change).
+  Pipelines and the sync use local accounts.
+
+**Known limits:**
+
+- A change of groups or of the mapping file takes effect at the person's next sign-in, at most 12 hours later.
+- **Leaving a staff group removes staff status and the memberships the groups gave, not what the person set up while they
+  were staff.** Staff can add themselves or others as members of Product Types and Products (these count as granted by
+  hand and stay), and create local accounts with a password, outside Keycloak and the 12 hours. After removing someone
+  from a staff group, review the memberships and the local accounts they added.
+- Disabling a person in Keycloak does not end their open DefectDojo session. Deactivate the account **in DefectDojo** to
+  cut it at once.
+- Signing out of DefectDojo does not sign out of Keycloak: the next click on the button may sign the person in again
+  without a password. How often a password is really asked is decided by the realm's SSO session length in Keycloak
+  (Realm settings → Sessions), not by the 12 hours.
+- Every member of a Product Type can also **edit** its findings; 3.x open source has no read-only access.
+- After "Keycloak is not available" the button refuses at once for 5 more seconds before Keycloak is asked again. Each
+  uwsgi process counts these seconds for itself, so answers can differ for a moment.
+- **The corporate 2.40 is a separate project.** Nothing here migrates it, and its accounts cannot simply be taken over:
+  existing usernames are refused by design. That project needs a way to link them, and whoever links an existing account
+  must also delete its API token and make its password unusable; the add-on only stops **new** tokens.
+- The add-on is ours: test it again at every DefectDojo upgrade (§8 "Bumping the DefectDojo version").
+
+**Test Keycloak** (test only). With the test DefectDojo seeded:
+
+```bash
+make keycloak-up      # Keycloak on http://localhost:8180 (KEYCLOAK_PORT); recreates DefectDojo with sign-in on
+make test-keycloak    # real sign-ins, needs the image python:3.12-slim and PyPI, so not inside the air gap
+make keycloak-down    # removes Keycloak; DefectDojo goes on without the button
+```
+
+- Users, all with the password `KEYCLOAK_DEMO_PASSWORD` (default `demo`): `kc_payments` (gateway, billing, fraud),
+  `kc_retail` (storefront, loyalty), `kc_admin` (staff), `kc_nogroup` (sees nothing). Keycloak's own console:
+  `admin` / `KEYCLOAK_ADMIN_PASSWORD` (default `admin`).
+- **The image `quay.io/keycloak/keycloak:26.4` is in no release tarball.** Inside the air gap either set
+  `KEYCLOAK_IMAGE=<internal registry>/keycloak/keycloak:26.4` in `.env`, or carry it over from a machine with internet:
+  `docker pull --platform linux/amd64 quay.io/keycloak/keycloak:26.4`, then
+  `docker save quay.io/keycloak/keycloak:26.4 | gzip > keycloak-26.4-amd64.tar.gz`, and on the test machine
+  `gunzip -c keycloak-26.4-amd64.tar.gz | docker load`. We neither harden nor scan it, and it runs in development mode:
+  never use it for real accounts.
+- An edit of `keycloak/groups.yaml` applies at the next sign-in. An edit of `keycloak/realm.json`, `DD_PORT`,
+  the passwords or the client secret needs `make keycloak-down keycloak-up`: only a new Keycloak container reads
+  `realm.json`.
+- `KEYCLOAK_PORT` is part of the issuer. After a change, run `make keycloak-down keycloak-up` **and** delete the `kc_*` accounts
+  in the test DefectDojo (Users, as the local admin), or they are refused with "An account named ... already exists". Or
+  change the port back.
+- `make defectdojo-up` while Keycloak runs switches sign-in **off** again: rerun `make keycloak-up`. `make defectdojo-down`
+  leaves Keycloak running: run `make keycloak-down` too.
 
 ### The Airflow sandbox (`make airflow-demo`)
 
@@ -718,15 +910,19 @@ Demo users exist only for testing. In production, run `setup_rbac.py --no-demo-u
 | `DD_API_URL` | DefectDojo base URL the sync calls (demo: `http://defectdojo-nginx:8080`) |
 | `DD_PUBLIC_URL` | base URL managers' browsers use; becomes every `finding_url` (demo default `http://localhost:8080`) |
 | `DD_API_TOKEN` | API v2 token of the sync user; if empty, `DD_SYNC_USER` + `DD_SYNC_PASSWORD` are used |
-| `DD_SYNC_USER/PASSWORD` | username/password of the sync user (global Reader) |
+| `DD_SYNC_USER/PASSWORD` | username/password of the sync user (global Reader on DefectDojo 2.40, staff on 3.x; §5 "DefectDojo service user") |
 | `DD_VERIFY` | `true` (default), `false`, or a CA bundle path for DefectDojo TLS |
 | `CLICKHOUSE_SYNC_URL`, `CLICKHOUSE_VERIFY` | optional: full ClickHouse URL / TLS verify for the sync (default `http://CLICKHOUSE_HOST:CLICKHOUSE_PORT`) |
 | `DD_SYNC_GUARD_RATIO` | deletion guard threshold, default `0.8`, must be in (0, 1] (0 would disable the guard: the sync refuses to start); read by the CLI / `make sync-full`; the Airflow DAGs read `guard_ratio` from the `defectdojo_api` connection extra instead; not in `.env.example` |
-| `DD_DJANGO_IMAGE`, `DD_NGINX_IMAGE` | DefectDojo images of the test compose file (default `defectdojo/defectdojo-*:2.40.3` from Docker Hub; inside the air gap the internal registry's copies) |
 | `DD_PORT`, `DD_DB_PASSWORD`, `DD_SECRET_KEY`, `DD_CREDENTIAL_AES_256_KEY`, `DD_ADMIN_USER/PASSWORD`, `DD_DEMO_USER_PASSWORD` | test-only DefectDojo (`docker-compose.defectdojo.yml`, `seed.py`); not used in production |
+| `KEYCLOAK_IMAGE`, `KEYCLOAK_PORT`, `KEYCLOAK_DEMO_PASSWORD`, `KEYCLOAK_ADMIN_PASSWORD`, `DD_KEYCLOAK_CLIENT_SECRET` | test-only Keycloak (`docker-compose.keycloak.yml`; defaults: `quay.io/keycloak/keycloak:26.4`, 8180, `demo`, `admin`, a development secret). The demo password and the secret must not contain double quotes, backslashes or `${...}` |
+| `DD_KEYCLOAK_ENABLED`, `DD_KEYCLOAK_ISSUER` and the other `DD_KEYCLOAK_*` | **not** read from `.env`: `docker-compose.keycloak.yml` sets them for the test DefectDojo. For your own deployment of the image see §5 "Keycloak sign-in for DefectDojo" |
 | `AIRFLOW_IMAGE`, `AIRFLOW_PORT`, `AIRFLOW_ADMIN_PASSWORD` | test-only Airflow (`docker-compose.airflow.yml`). `AIRFLOW_IMAGE` is empty by default: the sandbox then runs `${IMAGE_REGISTRY}/repo-scan-airflow:${IMAGE_TAG}`; set it only to test another image (e.g. `apache/airflow:2.10.5`). Also read by `make dag-check`. An old `AIRFLOW_IMAGE=apache/airflow:2.10.5` line keeps Airflow 2.10: remove it |
 | `DEMO_USER_PASSWORD` | password for demo users (testing only) |
 | `TALISMAN_ENABLED` | `true` to enable Superset's CSP headers (recommended behind HTTPS) |
+
+`DD_NETWORK` is a **make** variable, not an `.env` setting: the Docker network the integration tests join (default
+`repo-scan-dashboard_default`).
 
 Feature flags set in `superset_config.py`: `DASHBOARD_RBAC` (dashboard visible only
 to listed roles) and `RLS_IN_SQLLAB` (RLS also applies in SQL Lab, as a backstop).
@@ -766,8 +962,8 @@ ClickHouse volumes cannot be opened by 25.8 (tested): see §5 "Upgrade from v6.1
 The table renders HTML (`allow_render_html`) so that `finding_link` is a clickable link. The setting applies to
 **every** column of the table, not only the link: `title`, `product` (Product name), `repo` (Engagement name),
 `source` (fixed values from the Engagement name prefix, or a finding tag) and `defect_type` (Test type name) are
-text that DefectDojo users with **Writer** rights (or
-scanner reports they import) control. Superset sanitises the cell HTML: scripts and event handlers (`onclick`, `onerror`, ...) are
+text that DefectDojo users with **Writer** rights (2.40), or every member of the Product Type (3.x), or scanner reports
+they import control. Superset sanitises the cell HTML: scripts and event handlers (`onclick`, `onerror`, ...) are
 removed, but `<a href>` links and `<img src>` images survive. So someone who can edit a Product, Engagement or
 finding in DefectDojo can show a link or a remote image to every viewer of that division (phishing link, or an
 image that reveals viewers' IPs to an outside host; in the air gap, only to internal hosts). Accepted because those
@@ -808,69 +1004,60 @@ later in a third-party base fails only that job, not the main one.
 
 ### DefectDojo images (`repo-scan-defectdojo`, `repo-scan-defectdojo-nginx`)
 
-Test-only images, built `FROM defectdojo/defectdojo-django:2.40.3` and `defectdojo/defectdojo-nginx:2.40.3`
-(`ARG DEFECTDOJO_VERSION=2.40.3` in both Dockerfiles; we stay on 2.40.3), amd64 only. Same gate as the others
+Test-only images, built `FROM defectdojo/defectdojo-django:3.6.201` and `defectdojo/defectdojo-nginx:3.6.201`
+(`ARG DEFECTDOJO_VERSION=3.6.201` in both Dockerfiles), amd64 only. Same gate as the others
 (Trivy 0.77.0, `--ignore-unfixed`, no `.trivyignore`, no allowlists). Unfixed findings remain, as in the Superset
-image. Upstream `WORKDIR`, `ENTRYPOINT`, `CMD` and entrypoint scripts are unchanged, the runtime user is uid 1001
-as upstream, and nothing changes the database schema (the build runs `makemigrations --check`).
+image. Upstream `WORKDIR`, `ENTRYPOINT`, `CMD` and entrypoint scripts are unchanged, and the runtime user is uid 1001
+as upstream. DefectDojo's own source files and tables are not changed. The add-on brings two tables of its own.
 
 | Change | Reason |
 |---|---|
 | nginx: `apk upgrade` | only change to that image |
 | django: `apt-get upgrade` + autoremove | base predates current Debian security fixes |
-| Python packages pinned in `docker/defectdojo/requirements-security.txt` (wheels only: the image has no compiler) | each pin lists the CVEs it fixes. Groups below |
-| Build-time checks: `pip check`, `manage.py check`, load of the tagulous serializers, `manage.py makemigrations --check --dry-run` | a library upgrade that breaks a constraint, Django's system checks or would need a new migration fails the build, not a test machine |
-| **Code patch (a): django-tagulous 2.1.0 serializer** | forced by Django 5.2: tagulous 2.1.0 (DefectDojo's pin) wraps `django.core.serializers.python._get_model`, which Django 5.2 replaced with `Deserializer._get_model_from_node`. Without the patch every `loaddata` fails with `AttributeError`, including the one in migration `dojo.0106_role_model`, so **a fresh database cannot be migrated**. Same fix as tagulous 2.2.0 (and as the fork DefectDojo 2.54 pins). The Dockerfile replaces two lines in `tagulous/serializers/base.py`, **asserts each exact upstream line** (another tagulous version fails the build), and the check step loads the serializers |
-| **(b) Removed `/tmp/wheels`** | upstream leaves 128 wheels from its build there, including vulnerable versions (Django 5.1.2, urllib3 1.26.18, cryptography 43.0.3 ...). Nothing uses them at runtime; removing them keeps old vulnerable code out of the image |
-| **(c) Test-only: `tests/defectdojo/decode_vcr_cassettes.py`** | DefectDojo's JIRA vcr cassettes hold gzip bodies with `Content-Encoding: gzip`; vcrpy replay under urllib3 2 hands them over undecoded, so every JIRA test fails with `JSONDecodeError`. Upstream re-recorded them with plain bodies when it moved to urllib3 2 (commit `64c7c38e3b`, release 2.46.0, no code change). The script decodes the bodies (vcrpy's own `decode_response`) and runs for **both** images before the unit tests. Nothing in the images changes |
-| **(c) Test-only: unit-test runner runs as root** | `run_unittests.sh` runs the suite as root in the runner only (upstream CI does the same: tests write into `/app`, owned by root). The image itself is not changed by this: its Dockerfile ends with `USER 1001` (`docker inspect` shows it) |
+| `mozilla-django-oidc==5.0.2` (`docker/defectdojo/requirements-security.txt`, wheels only: the image has no compiler) | the OpenID Connect library of the add-on. It is the only package added: DefectDojo 3.6.201 needs no security pins |
+| Add-on `/app/dojo_keycloak` and `/app/dojo/settings/local_settings.py` | Keycloak sign-in, off by default (§5 "Keycloak sign-in for DefectDojo"). It uses DefectDojo's extension points only: `local_settings.py`, `EXTRA_URL_PATTERNS` and the template directories |
+| Build-time checks: `pip check`, `manage.py check`, `manage.py makemigrations --check --dry-run` | a broken constraint, a failing system check or a missing migration fails the build, not a test machine |
+| `pip` removed (last step) | the only findings of the stock image are in libraries vendored inside pip (msgpack, setuptools, urllib3). Nothing needs pip at runtime. To add a package, change `requirements-security.txt` and rebuild |
 
-**Python pin groups** (all exact `==`, each with its CVEs in the file). Several cross major versions or go past
-DefectDojo's own pins:
+**Unit-test gate.** `defectdojo-unittests.yml` runs DefectDojo's own suite on the hardened image and compares the failing
+ids with `tests/fixtures/defectdojo-unittest-baseline-3.6.201.txt`, the ids that fail on the **upstream** image. The hardened
+image **must add none** (a new id fails the job; ids that now pass are only reported). While that file is not committed,
+every run also runs the suite on the upstream image and compares with that result, which takes about twice as long. It runs
+on pull requests that touch the DefectDojo images or `tests/defectdojo/`, weekly (Monday 03:00 UTC, to pick up new
+Debian/PyPI patches), and by hand (`workflow_dispatch`, input `record_baseline` = run on the upstream image only and upload
+the baseline).
 
-| Group | Pins | Notes |
-|---|---|---|
-| Framework | `Django==5.2.20`, `djangorestframework==3.18.2`, `sqlparse==0.6.0` | Django 5.1.x has no fix for CVE-2026-15307, so 5.2 (forces patch (a)). 5.2.20 fixes CVE-2026-132092 (CRITICAL) and CVE-2026-124827, published after v6.1.0-r6 |
-| Crypto / TLS / auth | `cryptography==50.0.0`, `pyOpenSSL==26.4.0`, `PyJWT==2.14.0`, `oauthlib==4.0.1`, `social-auth-core==5.0.0`, `certifi==2026.10.18` | 26.4.0 is the first pyOpenSSL that accepts cryptography 50 |
-| HTTP | `urllib3==2.8.0` (1.26 -> 2), `requests==2.34.0`, `vcrpy==8.2.1` | `requests` is forced by social-auth-core 5; `vcrpy` is a test-only library upstream installs |
-| Other libraries | `GitPython==3.2.1`, `asteval==1.0.6`, `lxml==6.1.0`, `pillow==13.0.0` | |
-| Build tooling | `setuptools==80.10.2`, `wheel==0.46.2` | **setuptools must stay below 82**: 82 drops `pkg_resources`, which `django-polymorphic` 3.1.0 imports. 80.10.2 is the first that vendors a fixed `wheel` |
-| Pulled in by the upgrades (no CVE of their own) | `cffi==2.0.0`, `pysaml2==7.5.5`, `requests==2.34.0` | `cryptography>=49` needs `cffi>=2.0.0`; pyOpenSSL 26 has no `OpenSSL.crypto.verify`, which older `pysaml2` calls (7.5.1-7.5.4 require pyOpenSSL<24.3); only 7.5.5 works |
+The release image does not contain the tests. `tests/defectdojo/Dockerfile.unittests` adds them, for the test run only, from
+DefectDojo's source tag (checked by checksum), together with the test libraries and pip. `run_unittests.sh` runs that image
+as root (the suite writes into `/app`; upstream's CI does the same) in upstream's three phases: parallel, `non-parallel`,
+`transactional`. The add-on has its own tests: `tests/defectdojo/run_keycloak_tests.sh IMAGE` (CI job `defectdojo-images`).
 
-**Unit-test gate.** `defectdojo-unittests.yml` runs DefectDojo's own suite (`/app/unittests`, 2849 tests, 482
-skipped; about 5-6 minutes) on the hardened image and compares the failing ids with
-`tests/fixtures/defectdojo-unittest-baseline-2.40.3.txt`. The **upstream 2.40.3 image has 192 failing ids**, all
-because the `docs/` tree is not in the image; the hardened image fails the same 192 and **must add none** (a new id
-fails the job; ids that now pass are only reported). It runs on pull requests that touch the DefectDojo images or
-`tests/defectdojo/`, weekly (Monday 03:00 UTC, to pick up new Debian/PyPI patches), and by hand
-(`workflow_dispatch`, input `record_baseline` = run on the upstream image only and upload the baseline).
-
-**Bumping the DefectDojo version** (for example 2.40.3 -> 2.40.4). The build refuses to run on pins nobody reviewed:
+**Bumping the DefectDojo version** (for example 3.6.201 -> 3.6.202). The build refuses to run on pins nobody reviewed:
 
 1. Change `ARG DEFECTDOJO_VERSION` in **both** `docker/defectdojo/Dockerfile` and `docker/defectdojo-nginx/Dockerfile`,
    and the `# reviewed-for:` line in `docker/defectdojo/requirements-security.txt` (the build asserts it equals
-   `DEFECTDOJO_VERSION` and `dojo.__version__`).
-2. Rescan the new **upstream** image with Trivy, review every pin (raise, drop or add), re-pin, and re-check that
-   each Dockerfile patch still asserts (patch (a): the tagulous lines; DefectDojo may have moved to Django 5.2 or a
-   newer tagulous, which makes it unnecessary). `make scan` must give 0 fixable HIGH/CRITICAL.
-3. Rerun the three test sets:
+   `DEFECTDOJO_VERSION` and `dojo.__version__`). In `tests/defectdojo/Dockerfile.unittests` change the version in the URL and
+   the checksum (`curl -sL <url> | sha256sum`). Read the upstream `docker-compose.yml` of the new version for changed
+   services or variables.
+2. Rescan the new **upstream** image with Trivy and review the pins (raise, drop or add). Pins are installed with
+   `--no-deps`, then `pip check` runs. `make scan` must give 0 fixable HIGH/CRITICAL.
+3. Rerun the four test sets:
    1. DefectDojo's unit tests: the `defectdojo-unittests` workflow (opens on the PR; must add no failing id).
    2. The demo and integration tests: `make defectdojo-up defectdojo-check-worker defectdojo-seed sync-full rbac verify test-integration`
       (`test-integration` is `pytest tests/integration`; it includes `test_defectdojo_smoke.py`).
-   3. **Manual** restart check on an existing data volume (no test does this): with DefectDojo running and seeded,
-      `docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo stop`
-      (or `make defectdojo-down`), then `make defectdojo-up` on the same volumes. `dd-initializer` must exit 0 and
-      its log must end with `No migrations to apply.` (the new image must not migrate anything).
-4. Record a new baseline. In `.github/workflows/defectdojo-unittests.yml` replace `2.40.3` in every place
-   (`grep -n 2.40.3 .github/workflows/defectdojo-unittests.yml` shows every place): the header comment (baseline file name and `out/...` file name),
-   `UPSTREAM_IMAGE`, `BASELINE`, the `hashFiles(...)` condition of the upstream step and of the compare step, and the output path in the upstream step's `run:`. Run the workflow by
-   hand with `record_baseline` = true, download the `defectdojo-unittests`
-   artifact, commit `out/defectdojo-unittest-baseline-<new version>.txt` as
-   `tests/fixtures/defectdojo-unittest-baseline-<new version>.txt` and delete the old file. Also update
-   `docker-compose.defectdojo.yml`/`.env.example`/docs that say 2.40.3. Without a committed baseline the workflow runs
-   the upstream image on every run and skips the comparison.
+   3. The add-on: `tests/defectdojo/run_keycloak_tests.sh <image>`, and on the seeded stack
+      `make keycloak-up test-keycloak keycloak-down`. Look at the login page in a browser too: the button is added to
+      DefectDojo's own template.
+   4. **Manual** restart check on an existing data volume (no test does this): with the **old** version running and
+      seeded, `make defectdojo-down`, then `make defectdojo-up` with the new images on the same volumes. `dd-initializer` must
+      exit 0. It applies the new version's migrations, which cannot be undone: an older DefectDojo no longer opens
+      this volume.
+4. Record a new baseline. `grep -n 3.6.201 .github/workflows/defectdojo-unittests.yml` shows every place to change. Run the
+   workflow by hand with `record_baseline` = true, download the artifact `defectdojo-unittests`, commit its
+   `defectdojo-unittest-baseline-<new version>.txt` to `tests/fixtures/` and delete the old file. Also update
+   `docker-compose.defectdojo.yml`, `.env.example`, the Makefile and the docs that say 3.6.201.
 5. The release matrix is fail-fast and includes both DefectDojo images: a fixable CVE in either blocks the **whole**
-   release (including the four production images) until the pins are updated (§9).
+   release (including the four production images) until it is fixed (§9).
 
 ### Airflow image (`repo-scan-airflow`)
 
@@ -937,9 +1124,9 @@ are unchanged.
 | Dashboard does not change after a status change in DefectDojo (e.g. marked false positive) | (1) the sync has not run yet: the incremental DAG runs every 15 min (or `make sync`); (2) Superset caches chart results for **5 minutes** (`CACHE_DEFAULT_TIMEOUT = 300` in `superset_config.py`), so a chart can lag up to 5 min after the sync. Force it: dashboard **⋯ → Refresh dashboard** (or a chart's **⋯ → Force refresh**), which bypasses the cache |
 | Dashboard shows fewer open findings than DefectDojo, or a finding found today is missing | the charts still have the time range `Last quarter` on `found_at` (dashboards built by `setup_rbac.py` before this fix): it hides findings first found more than about 3 months ago and, because Superset's `Last <period>` ranges end at today 00:00, findings found today. Rerun `make rbac-prod` (it rewrites the charts: no time range on the status charts, `90 days ago : now` on "Findings over time by severity"). A chart built by hand: Time range **No filter** |
 | `WARNING unmapped product suites: {...}` | a DefectDojo Product Type has no row in `security.product_suites` (or differs in case/whitespace). Its findings have `division = ''`: only `Admin`/`Sec_Leadership` see them. Insert the mapping (§5); the next incremental run fixes the rows |
-| Full sync fails with `GuardError` (CLI exit 2); "no tombstones written" | DefectDojo returned < `DD_SYNC_GUARD_RATIO` (80%) of the live findings: usually the sync user lost global Reader or DefectDojo had an outage. Nothing was removed. Fix the cause and rerun; if the drop is real (mass deletion), override it for one run with `docker compose run --rm -e DD_SYNC_GUARD_RATIO=0.5 dd-sync full` (`DD_SYNC_GUARD_RATIO=0.5 make sync-full` does NOT work: compose passes only `.env` and `-e`, not your shell; the DAG reads `guard_ratio` from the `defectdojo_api` connection extra, default 0.8). The ratio must be in (0, 1] |
-| WARNING `the DefectDojo sync user has no global role; findings in products it cannot see are never tombstoned` | the sync user has no **directly granted** global role (a group role does not count). Grant global **Reader** to the user in DefectDojo |
-| WARNING `N findings in products not visible to the sync user were not tombstoned — check the sync user has global Reader` | same cause: deleted Products (and Products outside the user's Product Types) look like 404 to such a user, so their findings stay on the dashboard until fixed |
+| Full sync fails with `GuardError` (CLI exit 2); "no tombstones written" | DefectDojo returned < `DD_SYNC_GUARD_RATIO` (80%) of the live findings: usually the sync user lost its access to every Product (global Reader on 2.40, staff on 3.x) or DefectDojo had an outage. Nothing was removed. Fix the cause and rerun; if the drop is real (mass deletion), override it for one run with `docker compose run --rm -e DD_SYNC_GUARD_RATIO=0.5 dd-sync full` (`DD_SYNC_GUARD_RATIO=0.5 make sync-full` does NOT work: compose passes only `.env` and `-e`, not your shell; the DAG reads `guard_ratio` from the `defectdojo_api` connection extra, default 0.8). The ratio must be in (0, 1] |
+| WARNING `the DefectDojo sync user does not see every product; findings in products it cannot see are never tombstoned — give it global Reader (DefectDojo 2.x) or staff status (3.x)` | DefectDojo 2.40: the sync user has no **directly granted** global role (a group role does not count, staff does not either): grant global **Reader**. DefectDojo 3.x: tick staff status on the user (§5 "DefectDojo service user") |
+| WARNING `N findings in products not visible to the sync user were not tombstoned — check the sync user has global Reader (DefectDojo 2.x) or staff status (3.x)` | same cause: deleted Products (and Products outside the user's Product Types) look like 404 to such a user, so their findings stay on the dashboard until fixed |
 | `make airflow-demo` prints "not ready yet" with HTTP 200 | the API answers but the scheduler or metadatabase is not `healthy` yet: the wait reads the health body on purpose. Give it time (`AIRFLOW_WAIT`, default 300 s) or read the logs it prints on timeout |
 | Sandbox Airflow is still 2.10 although the hardened image was loaded | an old `.env` sets `AIRFLOW_IMAGE=apache/airflow:2.10.5`; delete the line (§5 "Inside the air gap") |
 | `make airflow-demo` tries to build `docker/airflow` or fails to pull | `AIRFLOW_IMAGE` (or `IMAGE_REGISTRY` / `IMAGE_TAG`) names an image that is neither local nor pullable; compose then builds `docker/airflow` under that name, which fails offline. Load `airgap-airflow-amd64.tar.gz` or fix the name |
@@ -948,12 +1135,24 @@ are unchanged.
 | Source shows two names, e.g. `azure-devops,gitlab` | the Engagement has no name prefix and the finding carries two different `scm:` tags; rename the Engagement with its prefix (or remove the wrong tag), then a full sync |
 | GitLab and Azure DevOps findings of a same-named repo are mixed in one repo | both imports used the same `engagement_name` (and Product): name them `gitlab:<repo>` / `azure:<repo>` (§5 "DefectDojo sync"). Findings already imported into the shared Engagement stay there; re-import each source into its own Engagement and close or delete the mixed one |
 | Dashboard link opens the wrong host or an unreachable one | `DD_PUBLIC_URL` / Airflow Variable `defectdojo_public_url` is wrong. Fix it and run a full sync: `finding_url` is rebuilt only for rows the sync writes, and a full run writes all of them |
-| DefectDojo shows 403 "you don't have permission" after clicking a link | the manager's DefectDojo account has no role on that Product Type (Writer is needed to mark false positive). DefectDojo permissions are separate from Superset's: align them |
+| DefectDojo shows 403 "you don't have permission" after clicking a link | the manager's DefectDojo account has no access to that Product Type. 2.40: give it a role there (Writer is needed to mark false positive). 3.x: add it to the Product Type's authorized users, or, for a Keycloak account, to the right group (§5 "Keycloak sign-in for DefectDojo"). DefectDojo permissions are separate from Superset's: align them |
 | "Findings to review" shows `Unknown expression identifier` | Superset 6.1 raw-mode tables do not expand calculated columns on ClickHouse (it rewrites `` `col` `` to `"col"`); the chart is built in **aggregate** mode by `setup_rbac.py`. Rerun `make rbac` |
 | DefectDojo image build fails with `requirements-security.txt was reviewed for X, image is Y` | `DEFECTDOJO_VERSION` (or the base image) changed without reviewing the pins. Follow "Bumping the DefectDojo version" in §8, then set the `# reviewed-for:` line. Do not just edit the line |
-| CI job `defectdojo-images` (or the release) fails with a fixable HIGH/CRITICAL in `repo-scan-defectdojo` / `-nginx` | a CVE published after the last build. Run `make build scan-defectdojo` to see it, raise the pin in `docker/defectdojo/requirements-security.txt` (nginx/Debian packages are fixed by rebuilding; a local rebuild needs `docker build --pull --no-cache`, otherwise the cached apt/apk upgrade layers keep the old packages), rerun the three test sets (§8 "Bumping the DefectDojo version", step 3). The release matrix is fail-fast: until fixed, the release fails and no bundle is attached; images whose matrix jobs already finished may already be pushed (including `:latest`), not only DefectDojo ones. Only the `defectdojo-images` job fails in CI; the main job does not scan these images |
+| CI job `defectdojo-images` (or the release) fails with a fixable HIGH/CRITICAL in `repo-scan-defectdojo` / `-nginx` | a CVE published after the last build. Run `make build scan-defectdojo` to see it. A Python package: add a pin with its fixed version to `docker/defectdojo/requirements-security.txt`. nginx/Debian packages are fixed by rebuilding (a local rebuild needs `docker build --pull --no-cache`, otherwise the cached apt/apk upgrade layers keep the old packages). Then rerun the test sets (§8 "Bumping the DefectDojo version", step 3). The release matrix is fail-fast: until fixed, the release fails and no bundle is attached; images whose matrix jobs already finished may already be pushed (including `:latest`), not only DefectDojo ones. Only the `defectdojo-images` job fails in CI; the main job does not scan these images |
 | CI job `airflow-image` (or the release) fails with a fixable HIGH/CRITICAL in `repo-scan-airflow` | a CVE published after the last build. Run `make build scan-airflow` to see it, rebuild on a newer `apache/airflow:slim-<version>` base (`docker build --pull --no-cache`) or add pins to `docker/airflow/requirements-security.txt` (§8 "Airflow image"). The release matrix is fail-fast: until fixed, the release fails and no bundle is attached; images whose matrix jobs already finished may already be pushed (including `:latest`). Only the `airflow-image` job fails in CI |
 | Test DefectDojo runs unhardened images (Docker Hub names in `docker compose ... config`) | `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` set in an old `.env` (copied from v6.1.0-r4). Delete or comment them (§5 upgrade note) |
+| Login page: "Keycloak is not available, try again or use a local login" | the **DefectDojo server** cannot reach Keycloak (nothing answers within about 4 s, a 5xx, or a TLS error), even if your browser can. The log line `Keycloak sign-in refused:` names the error type. Check DNS, firewall and proxy from the uwsgi container, `DD_KEYCLOAK_INTERNAL_URL`, and `DD_KEYCLOAK_CA_BUNDLE` for `SSLError`. Local logins work meanwhile |
+| Login page: "Sign-in failed, please try again" | Keycloak answered, but the sign-in was not accepted. The log line `Keycloak sign-in refused:` says why: HTTP status 400/401 = wrong client secret or client; `another issuer` = `DD_KEYCLOAK_ISSUER` differs from the realm's `issuer`; `InvalidAudienceError` or `(azp)` = wrong client ID; `ImmatureSignatureError` or `ExpiredSignatureError` = clocks differ by more than 30 s (NTP) |
+| Login page: "Sign-in expired, please try again" | the browser came back without the session it started with: an old tab, the back button, a second click, or DefectDojo opened under another host name than the redirect URL. Start again from the login page |
+| Login page: "An account named "..." already exists in DefectDojo. Ask an administrator." | **Many people at once, who could sign in before:** the issuer changed (`DD_KEYCLOAK_ISSUER`; test setup: `KEYCLOAK_PORT`). Restore the old issuer; do **not** rename or delete accounts (only the test `kc_*` accounts may be deleted, §5). **One person:** by design, a Keycloak user never takes over an existing account (§5). Rename the existing DefectDojo account, or delete it if nobody needs it; the next sign-in creates a new one. It also appears when a Keycloak user was deleted and created again: the new one has another id |
+| Login page: "Your DefectDojo account is deactivated. Ask an administrator." | the linked DefectDojo account is not active. Activate it on the user's edit page if the person may come back |
+| Login page: "Keycloak did not send a usable username. Ask an administrator." | the ID token has no `preferred_username`, or it holds characters or a length DefectDojo does not allow. Check the client scope `profile` in Keycloak |
+| Login page: "Sign-in with Keycloak is not configured correctly. Ask an administrator or use a local login." | the mapping file (`DD_KEYCLOAK_GROUP_MAP`) became unreadable or invalid after the start. The log line `the group map is broken:` names the mistake. Fix the file; no restart needed |
+| "Accounts that sign in with Keycloak cannot have an API token", or "you don't have permission" on the API key page | by design (§5). Use a local account for scripts. An administrator who ticks "Reset API token" on a Keycloak account gets the same refusal; the other changes of that form are saved |
+| Keycloak shows "Invalid parameter: redirect_uri" | the redirect URL is not registered for the client. Behind a TLS proxy, `http://` instead of `https://` in it means `DD_SECURE_PROXY_SSL_HEADER=True` is missing. Test Keycloak: `DD_PORT` changed after Keycloak was created, run `make keycloak-down keycloak-up` |
+| A Keycloak user signs in and sees no Product Types | no group of theirs is in the mapping file (a subgroup needs its path, `parent/child`), or the log says `has no 'groups' list` (the Group Membership mapper is missing or not added to the ID token) or `names Product Type '...', which does not exist` (names must match exactly). After a fix the person must sign in again |
+| DefectDojo does not start: `ImproperlyConfigured: DD_KEYCLOAK_...` | sign-in is enabled and that setting is missing or its file cannot be read or is invalid; the message names it (§5) |
+| No "Login with Keycloak" button | `DD_KEYCLOAK_ENABLED` is not `true` in the uwsgi container, an own `local_settings.py` lacks the two lines (§5), or the image is not ours (upstream or 2.40). Test setup: `make defectdojo-up` switched it off, run `make keycloak-up` |
 | ClickHouse init did not run | init scripts run only on an **empty** data volume; `make reset` (destroys data) or apply the SQL manually |
 | `ACCESS_DENIED` writing from Superset | expected: `superset_ro` is read-only |
 | Charts slow | every query aggregates the whole table through the view (the key is `finding_id` only, by design, §4.4): see "Sizing of the view" in §8 (give ClickHouse several GiB of memory for millions of findings); do not change the key or add `division` to it |

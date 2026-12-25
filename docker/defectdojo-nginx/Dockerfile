@@ -6,7 +6,7 @@
 #
 # Only change: `apk upgrade` to pick up the latest Alpine security fixes
 # (0 fixable HIGH/CRITICAL, see AGENTS.md §8). Upstream entrypoint and config are kept.
-ARG DEFECTDOJO_VERSION=2.40.3
+ARG DEFECTDOJO_VERSION=3.6.201
 FROM defectdojo/defectdojo-nginx:${DEFECTDOJO_VERSION}
 
 USER root

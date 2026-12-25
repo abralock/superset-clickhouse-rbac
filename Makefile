@@ -2,6 +2,7 @@ COMPOSE  := docker compose
 REGISTRY ?= $(shell grep -E '^IMAGE_REGISTRY=' .env 2>/dev/null | cut -d= -f2 || echo ghcr.io/abralock)
 TAG      ?= $(shell grep -E '^IMAGE_TAG=' .env 2>/dev/null | cut -d= -f2 || echo latest)
 DD_PORT  ?= $(or $(shell grep -E '^DD_PORT=' .env 2>/dev/null | cut -d= -f2),8080)
+KEYCLOAK_PORT ?= $(or $(shell grep -E '^KEYCLOAK_PORT=' .env 2>/dev/null | cut -d= -f2),8180)
 AIRFLOW_PORT ?= $(or $(shell grep -E '^AIRFLOW_PORT=' .env 2>/dev/null | cut -d= -f2),8082)
 IMAGES   := superset-clickhouse repo-scan-clickhouse repo-scan-postgres repo-scan-valkey
 # Hardened images of the test-only DefectDojo (amd64 only; separate gate and tarball)
@@ -14,13 +15,15 @@ TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v triv
             -v $(CURDIR):/src:ro aquasec/trivy:0.77.0
 
 .PHONY: defectdojo-check-worker up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-defectdojo scan-airflow scan-repo logs save save-defectdojo save-airflow sync sync-full \
-        defectdojo-up defectdojo-seed defectdojo-down airflow-demo dag-check
+        defectdojo-up defectdojo-seed defectdojo-down keycloak-up keycloak-down test-keycloak airflow-demo dag-check
 
-# Test-only DefectDojo 2.40.3 (hardened images: DD_IMAGES, own scan/save targets).
+# Test-only DefectDojo 3.6.201 (hardened images: DD_IMAGES, own scan/save targets).
 DDCOMPOSE   := docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo
 DD_SERVICES := dd-postgres dd-redis dd-initializer dd-uwsgi dd-celerybeat dd-celeryworker defectdojo-nginx
 
-TESTPY   := docker run --rm --network repo-scan-dashboard_default --env-file .env -e PYTHONPATH=/src/airflow/dags -v $(CURDIR):/src -w /src python:3.12-slim
+# The integration tests join this network: another COMPOSE_PROJECT_NAME needs DD_NETWORK=<project>_default.
+DD_NETWORK ?= repo-scan-dashboard_default
+TESTPY    = docker run --rm --network $(DD_NETWORK) --env-file .env $(TEST_ENV) -e PYTHONPATH=/src/airflow/dags -v $(CURDIR):/src -w /src python:3.12-slim
 
 .env:
 	cp .env.example .env
@@ -117,13 +120,13 @@ sync:                 ## Incremental DefectDojo -> ClickHouse sync (profile "syn
 sync-full:            ## Full DefectDojo -> ClickHouse sync with tombstones
 	$(COMPOSE) run --rm dd-sync full
 
-defectdojo-up: .env   ## Test only: start DefectDojo 2.40.3 and wait for its API (first start: minutes)
+defectdojo-up: .env   ## Test only: start DefectDojo 3.6.201 and wait for its API (first start: minutes)
 	@# A first start can fail with "failed to mkdir ... file exists": Docker races while several
-	@# containers populate the new shared dd_media volume. A second `up` succeeds.
+	@# containers populate the new shared dd36_media volume. A second `up` succeeds.
 	$(DDCOMPOSE) up -d $(DD_SERVICES) || $(DDCOMPOSE) up -d $(DD_SERVICES)
 	@# The API answers long before dd-initializer has migrated the DB and created the
 	@# admin user, so wait for the initializer to exit 0 first, then for the API.
-	@# DRF answers an anonymous /api/v2/ with 403 in 2.40.3 (session auth listed first), not 401.
+	@# DRF answers an anonymous /api/v2/ with 403 (session auth listed first), not 401.
 	@echo "waiting for dd-initializer and http://localhost:$(DD_PORT)/api/v2/ (timeout 900 s)"
 	@deadline=$$(( $$(date +%s) + 900 )); \
 	while [ $$(date +%s) -lt $$deadline ]; do \
@@ -140,7 +143,7 @@ defectdojo-up: .env   ## Test only: start DefectDojo 2.40.3 and wait for its API
 	echo "DefectDojo not ready within 900 s; dd-initializer logs:"; \
 	$(DDCOMPOSE) logs --no-color --tail 200 dd-initializer; exit 1
 
-defectdojo-check-worker:  ## Test only: fail unless the DefectDojo Celery worker answers a ping (runs on the upgraded libraries)
+defectdojo-check-worker:  ## Test only: fail unless the DefectDojo Celery worker answers a ping
 	$(DDCOMPOSE) exec -T dd-celeryworker celery --app=dojo inspect ping --timeout 20
 
 defectdojo-seed:      ## Test only: idempotent mock data + users in DefectDojo
@@ -148,6 +151,36 @@ defectdojo-seed:      ## Test only: idempotent mock data + users in DefectDojo
 
 defectdojo-down:      ## Test only: stop DefectDojo, keep its data
 	$(DDCOMPOSE) down $(DD_SERVICES)
+
+KCCOMPOSE := docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml -f docker-compose.keycloak.yml \
+             --profile defectdojo --profile keycloak
+KC_REALM  := http://localhost:$(KEYCLOAK_PORT)/realms/defectdojo
+
+keycloak-up: .env     ## Test only: start a Keycloak 26.4 and switch on Keycloak sign-in in the test DefectDojo
+	$(KCCOMPOSE) up -d keycloak
+	@echo "waiting for $(KC_REALM) (timeout 300 s)"
+	@deadline=$$(( $$(date +%s) + 300 )); \
+	until curl -sf -o /dev/null -m 5 $(KC_REALM)/.well-known/openid-configuration; do \
+	  if [ $$(date +%s) -ge $$deadline ]; then \
+	    echo "Keycloak not ready within 300 s; logs:"; $(KCCOMPOSE) logs --no-color --tail 100 keycloak; exit 1; \
+	  fi; \
+	  sleep 3; \
+	done
+	@# nginx looks up dd-uwsgi only when it starts, and the new dd-uwsgi can get another address.
+	$(KCCOMPOSE) rm -sf defectdojo-nginx
+	$(MAKE) --no-print-directory defectdojo-up DDCOMPOSE="$(KCCOMPOSE)"
+	@echo "Login with Keycloak is on: http://localhost:$(DD_PORT)/login"
+
+keycloak-down:        ## Test only: remove Keycloak; a running test DefectDojo goes on without Keycloak sign-in
+	$(KCCOMPOSE) rm -sf keycloak
+	@if [ -n "$$($(DDCOMPOSE) ps -q dd-uwsgi)" ]; then \
+	  $(DDCOMPOSE) rm -sf defectdojo-nginx && $(MAKE) --no-print-directory defectdojo-up; \
+	fi
+
+# Inside the compose network; the test maps the browser's localhost addresses to the services (see its docstring).
+test-keycloak: TEST_ENV = -e DD_KEYCLOAK_ENABLED=true -e DD_PORT=$(DD_PORT) -e KEYCLOAK_PORT=$(KEYCLOAK_PORT)
+test-keycloak:        ## Real sign-ins against the test Keycloak (needs keycloak-up and defectdojo-seed)
+	$(TESTPY) sh -c "pip install -q pytest requests && pytest -q tests/integration/test_keycloak_login.py"
 
 AFCOMPOSE := docker compose -f docker-compose.yml -f docker-compose.airflow.yml --profile airflow
 

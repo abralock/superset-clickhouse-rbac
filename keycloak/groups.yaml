@@ -1,0 +1,9 @@
+# TEST ONLY: which Keycloak group opens which Product Types (docker-compose.keycloak.yml).
+# Group and Product Type names must match exactly. Read again at every sign-in.
+# The realm sends full group paths: a name here is a top-level group, a subgroup is written parent/child.
+# Whoever leaves a staff group loses staff status, but not the memberships and local accounts they
+# added while they were staff: review those by hand (AGENTS.md, "Known limits").
+staff_groups: [dojo-admins]          # is_staff: sees and edits everything
+groups:
+  dojo-payments: [gateway, billing, fraud]     # Product Type names, exact
+  dojo-retail:   [storefront, loyalty]

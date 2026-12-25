@@ -490,7 +490,7 @@ def test_full_404_in_invisible_product_kept_and_warned_once(fake_dd, caplog):
     assert {19, 20} <= set(store.view_rows())
     msgs = [m for m in _warnings(caplog) if INVISIBLE_MSG in m]
     assert len(msgs) == 1 and msgs[0].startswith("2 ")
-    assert "global Reader" in msgs[0]
+    assert "global Reader (DefectDojo 2.x) or staff status (3.x)" in msgs[0]
 
 
 def test_full_404_mixed_visible_and_invisible(fake_dd, caplog):
@@ -520,7 +520,7 @@ def test_fake_store_product_ids_of():
 
 # --- R15: with a global role, a 404 is a deletion even when the product is gone ----------
 
-NO_GLOBAL_MSG = "has no global role"
+NO_GLOBAL_MSG = "does not see every product"
 
 
 def _product_with_two(fake_dd):
@@ -563,6 +563,48 @@ def test_full_no_global_role_keeps_deleted_product_and_warns(fake_dd, caplog):
     assert len([m for m in msgs if NO_GLOBAL_MSG in m]) == 1
     counts = [m for m in msgs if INVISIBLE_MSG in m]
     assert len(counts) == 1 and counts[0].startswith("2 ")
+
+
+def test_full_v3_not_staff_keeps_deleted_product_and_warns(fake_dd, caplog):
+    store = _product_with_two(fake_dd)
+    _delete_product_7(fake_dd)
+    fake_dd.v3 = True  # 3.x: no roles; the sync user is not staff
+
+    result = run_full(settings(), client(fake_dd), store, NOW2)
+
+    assert result.tombstoned == 0
+    assert {11, 12} <= set(store.view_rows())
+    msgs = _warnings(caplog)
+    first = [m for m in msgs if NO_GLOBAL_MSG in m]
+    assert len(first) == 1 and "staff" in first[0]
+    counts = [m for m in msgs if INVISIBLE_MSG in m]
+    assert len(counts) == 1 and counts[0].startswith("2 ") and "staff" in counts[0]
+
+
+def test_full_v3_staff_tombstones_deleted_product(fake_dd, caplog):
+    store = _product_with_two(fake_dd)
+    _delete_product_7(fake_dd)
+    fake_dd.v3 = True
+    fake_dd.is_staff = True
+
+    result = run_full(settings(), client(fake_dd), store, NOW2)
+
+    assert result.tombstoned == 2
+    assert sorted(store.view_rows()) == list(range(1, 11))
+    assert not [m for m in _warnings(caplog) if INVISIBLE_MSG in m or NO_GLOBAL_MSG in m]
+
+
+def test_full_2_40_staff_without_global_role_keeps_deleted_product(fake_dd, caplog):
+    """On 2.40 staff is not a way to see everything: findings are kept, as before."""
+    store = _product_with_two(fake_dd)
+    _delete_product_7(fake_dd)
+    fake_dd.global_role = None
+    fake_dd.is_staff = True
+
+    result = run_full(settings(), client(fake_dd), store, NOW2)
+
+    assert result.tombstoned == 0
+    assert {11, 12} <= set(store.view_rows())
 
 
 def test_full_no_candidates_skips_user_profile(fake_dd):

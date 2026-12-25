@@ -148,37 +148,81 @@ def test_finding_exists_401_raises(fake_dd):
         client(fake_dd, token="wrong").finding_exists(1)
 
 
-def test_has_global_role_true(fake_dd):
-    assert client(fake_dd).has_global_role() is True  # fake default: global Reader
+def test_sees_everything_true(fake_dd):
+    assert client(fake_dd).sees_everything() is True  # fake default: 2.40 with global Reader
     assert [r["path"] for r in fake_dd.requests] == ["/api/v2/user_profile/"]
     assert fake_dd.requests[0]["headers"]["Authorization"] == "Token abc"
 
 
 @pytest.mark.parametrize("global_role", [None, {"id": 3, "user": 2, "group": None, "role": None}])
-def test_has_global_role_false(fake_dd, global_role):
+def test_sees_everything_false(fake_dd, global_role):
     fake_dd.global_role = global_role
-    assert client(fake_dd).has_global_role() is False
+    assert client(fake_dd).sees_everything() is False
 
 
 @pytest.mark.parametrize("global_role", [None, "absent"])
-def test_has_global_role_superuser_true(fake_dd, global_role):
+def test_sees_everything_superuser_true(fake_dd, global_role):
     """A superuser sees every Product even without a global role (e.g. the admin)."""
     fake_dd.global_role = global_role
     fake_dd.is_superuser = True
-    assert client(fake_dd).has_global_role() is True
+    assert client(fake_dd).sees_everything() is True
 
 
-def test_has_global_role_absent_key_false(fake_dd):
+def test_sees_everything_absent_key_false(fake_dd):
     fake_dd.global_role = "absent"
-    assert client(fake_dd).has_global_role() is False
+    assert client(fake_dd).sees_everything() is False
 
 
-def test_has_global_role_5xx_raises(fake_dd):
+def test_sees_everything_v3_staff_true(fake_dd):
+    fake_dd.v3 = True
+    fake_dd.is_staff = True
+    assert client(fake_dd).sees_everything() is True
+
+
+def test_sees_everything_v3_superuser_true(fake_dd):
+    fake_dd.v3 = True
+    fake_dd.is_superuser = True
+    assert client(fake_dd).sees_everything() is True
+
+
+def test_sees_everything_v3_plain_user_false(fake_dd):
+    fake_dd.v3 = True
+    assert client(fake_dd).sees_everything() is False
+
+
+@pytest.mark.parametrize("value", ["yes", "true", 1, [True], None])
+def test_sees_everything_v3_staff_must_be_true_itself(fake_dd, value):
+    fake_dd.profile_override = {"user": {"is_staff": value}, "user_contact_info": None}
+    assert client(fake_dd).sees_everything() is False
+
+
+def test_sees_everything_2_40_staff_without_global_role_false(fake_dd):
+    """On 2.40 is_staff does not widen what the API returns: it must not count."""
+    fake_dd.global_role = None
+    fake_dd.is_staff = True
+    assert client(fake_dd).sees_everything() is False
+
+
+def test_sees_everything_2_40_staff_key_absent_but_members_present_false(fake_dd):
+    """No `global_role` key, but `product_member` shows this is 2.x, not 3.x."""
+    fake_dd.global_role = "absent"
+    fake_dd.is_staff = True
+    assert client(fake_dd).sees_everything() is False
+
+
+@pytest.mark.parametrize("body", [[], {"user": None}, {"user": "x"}, {}])
+def test_sees_everything_odd_body_false(fake_dd, body):
+    """Uncertain answers are False: findings are kept."""
+    fake_dd.profile_override = body
+    assert client(fake_dd).sees_everything() is False
+
+
+def test_sees_everything_5xx_raises(fake_dd):
     fake_dd.status_on_user_profile = 503
     with pytest.raises(requests.HTTPError):
-        client(fake_dd).has_global_role()
+        client(fake_dd).sees_everything()
 
 
-def test_has_global_role_401_raises(fake_dd):
+def test_sees_everything_401_raises(fake_dd):
     with pytest.raises(requests.HTTPError):
-        client(fake_dd, token="wrong").has_global_role()
+        client(fake_dd, token="wrong").sees_everything()

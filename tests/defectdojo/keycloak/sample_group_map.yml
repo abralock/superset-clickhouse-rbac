@@ -1,0 +1,4 @@
+staff_groups: [dojo-admins]
+groups:
+  dojo-payments: [gateway, billing, fraud]
+  dojo-retail:   [storefront, loyalty]

@@ -68,20 +68,28 @@ class DefectDojoClient:
                                      % (resp.status_code, finding_id), response=resp)
         return True
 
-    def has_global_role(self) -> bool:
-        """True when the token's user sees every Product: a global role, or a superuser.
+    def sees_everything(self) -> bool:
+        """True when the token's user sees every Product. When unsure, False (findings are kept).
 
-        GET /api/v2/user_profile/: `global_role` is null/absent without one, else an object
-        with a `role`; `user.is_superuser` is true for superusers (who see everything without
-        a global role). Errors raise: callers must not guess about visibility."""
+        GET /api/v2/user_profile/. A superuser (`user.is_superuser`) sees everything on every
+        version. DefectDojo 2.x answers with `global_role` (null without one, else an object
+        with a `role`) and `product_member`; a global role sees everything, and `is_staff`
+        does not widen what the API returns there, so it is ignored. DefectDojo 3.x has no
+        roles: the answer holds only `user` and `user_contact_info`, and `user.is_staff` sees
+        and edits every Product. A response is 3.x when neither `global_role` nor
+        `product_member` is in it. Errors raise: callers must not guess about visibility."""
         resp = self.session.get(self.base_url + "/api/v2/user_profile/", timeout=TIMEOUT)
         resp.raise_for_status()
         body = resp.json()
+        if not isinstance(body, dict):
+            return False
         user = body.get("user")
         if isinstance(user, dict) and user.get("is_superuser") is True:
             return True
-        global_role = body.get("global_role")
-        return isinstance(global_role, dict) and global_role.get("role") is not None
+        if "global_role" in body or "product_member" in body:  # 2.x
+            global_role = body.get("global_role")
+            return isinstance(global_role, dict) and global_role.get("role") is not None
+        return isinstance(user, dict) and user.get("is_staff") is True  # 3.x
 
     def products(self) -> Dict[int, Tuple[str, int]]:
         return {p["id"]: (p["name"], p["prod_type"])

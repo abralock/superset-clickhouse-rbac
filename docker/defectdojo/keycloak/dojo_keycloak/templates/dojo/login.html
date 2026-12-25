@@ -1,0 +1,11 @@
+{% extends "dojo/login.html" %}
+{% comment %}
+DefectDojo's own login page (the loader skips this file when it looks up the
+template named above) with a button after the form.
+{% endcomment %}
+{% load keycloak_login %}
+
+{% block content %}
+    {% keycloak_button as button %}
+    {{ block.super|after_form:button }}
+{% endblock %}

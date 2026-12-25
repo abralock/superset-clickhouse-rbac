@@ -1,4 +1,4 @@
-"""Seed a DefectDojo 2.40 with deterministic mock data and demo users (dev/CI only).
+"""Seed a DefectDojo (2.40 or 3.x) with deterministic mock data and demo users (dev/CI only).
 
 Layout (what the sync expects):
   Product Type = product suite -> Product -> Engagement = repo -> Test (type) -> Finding
@@ -8,6 +8,11 @@ Engagement seeded by an older version without the prefix is renamed in place.
 
 Idempotent: every object is looked up by name before it is created, and a Test
 that already has findings gets no new ones. Run it as often as you like.
+
+DefectDojo 2.40 has roles (global role Reader for dd_sync, a Writer membership on each
+manager's Product Types). 3.x has none: there `GET roles/` answers 404, dd_sync becomes
+staff (it then sees every Product) and the managers are added to `authorized_users` of
+their Product Types, next to the members already there.
 
 Env: DD_API_URL, DD_ADMIN_USER, DD_ADMIN_PASSWORD, DD_SYNC_USER, DD_SYNC_PASSWORD,
      DD_DEMO_USER_PASSWORD. Never prints passwords or tokens.
@@ -113,6 +118,14 @@ class Api:
         self._check(r, "PATCH", path)
         return r.json()
 
+    def roles(self):
+        """{name: id} on 2.40; None on 3.x, which has no roles (`roles/` answers 404)."""
+        r = self.s.get(self.base + "roles/", params={"limit": 500}, timeout=TIMEOUT)
+        if r.status_code == 404:
+            return None
+        self._check(r, "GET", "roles/")
+        return {x["name"]: x["id"] for x in r.json()["results"]}
+
     def ensure(self, path: str, lookup: dict, data: dict) -> dict:
         """First object matching `lookup` (exactly), else POST lookup+data."""
         for obj in self.list(path, **lookup):
@@ -183,7 +196,7 @@ def seed(api: Api, prefix: str, total: int) -> str:
     rng = random.Random(2026)
     layout = plan(rng, prefix)
 
-    roles = {r["name"]: r["id"] for r in api.list("roles/")}
+    roles = api.roles()  # None on DefectDojo 3.x
     type_ids = {t["name"]: t["id"] for t in api.list("test_types/")}
     missing = [t for t in TEST_TYPES if t not in type_ids]
     if missing:
@@ -241,6 +254,16 @@ def seed(api: Api, prefix: str, total: int) -> str:
                        {"password": os.environ[pw_var], "first_name": username,
                         "last_name": "(demo seed)", "email": "%s@example.local" % username,
                         "is_active": True})
+        if roles is None:  # 3.x: staff replaces the global role, authorized_users the membership
+            if global_role and not u.get("is_staff"):
+                api.patch("users/%d/" % u["id"], {"is_staff": True})
+            for suite in memberships:
+                pt_id = suite_ids[prefix + suite]
+                members = api.get("product_types/%d/" % pt_id)["authorized_users"]
+                if u["id"] not in members:  # PATCH replaces the list: keep the others
+                    api.patch("product_types/%d/" % pt_id,
+                              {"authorized_users": sorted(set(members) | {u["id"]})})
+            continue
         if global_role:
             api.ensure("global_roles/", {"user": u["id"]}, {"role": roles[global_role]})
         for suite, role in memberships.items():
