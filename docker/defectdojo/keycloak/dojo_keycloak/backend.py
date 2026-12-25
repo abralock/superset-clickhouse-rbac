@@ -1,6 +1,7 @@
 """Turns a verified Keycloak ID token into a DefectDojo account."""
 import logging
 
+import jwt
 import requests
 from django.conf import settings
 from django.core.exceptions import SuspiciousOperation, ValidationError
@@ -15,6 +16,8 @@ from .access import apply_groups
 from .models import KeycloakIdentity
 
 logger = logging.getLogger(__name__)
+
+CLOCK_LEEWAY_SECONDS = 30  # how far Keycloak's clock may differ from ours
 
 FAILED = "Sign-in failed, please try again"
 NO_USERNAME = "Keycloak did not send a usable username. Ask an administrator."
@@ -68,9 +71,15 @@ class KeycloakBackend(OIDCAuthenticationBackend):
             # A key set, a key or a token header without the expected fields.
             raise SuspiciousOperation("could not match the ID token to a signing key") from exc
 
+    def _verify_jws(self, payload, key):
+        # Replaces the library's decode step, which allows no clock difference at
+        # all: a token issued by a clock one second ahead of ours would fail.
+        return jwt.decode(payload, key, algorithms=[self.OIDC_RP_SIGN_ALGO], audience=self.OIDC_RP_CLIENT_ID,
+                          leeway=CLOCK_LEEWAY_SECONDS)
+
     def verify_token(self, token, **kwargs):
-        # The library checks the signature, the algorithm and the nonce, and "exp"
-        # if there is one.
+        # This checks the signature, the algorithm, the nonce and the times the token
+        # holds. The rest, and that there is an expiry at all, is checked here.
         claims = super().verify_token(token, **kwargs)
         audience = claims.get("aud")
         if claims.get("iss") != settings.KEYCLOAK_ISSUER:

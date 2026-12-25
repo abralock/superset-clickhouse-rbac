@@ -247,7 +247,7 @@ class GroupsClaimTest(SignInTestCase):
 
 class TokenTest(SignInTestCase):
     def test_wrong_token_refused(self):
-        past = int(time.time()) - 60
+        past = int(time.time()) - 120
         cases = {
             "issuer": {"claims": {"iss": "https://evil.example/realms/corp"}},
             "issuer prefix": {"claims": {"iss": ISSUER + "/"}},
@@ -276,6 +276,21 @@ class TokenTest(SignInTestCase):
                     setattr(self.kc, attribute, value)
                 self.refused_sign_in(FAILED)
                 self.assertIsNone(self.signed_in_as())
+
+    def test_clock_difference(self):
+        """Keycloak's clock may differ by up to 30 seconds from ours."""
+        for claim, offset, accepted in [
+            ("iat", 20, True), ("iat", 120, False), ("nbf", 20, True), ("nbf", 120, False),
+            ("exp", -20, True), ("exp", -120, False),
+        ]:
+            with self.subTest(claim=claim, offset=offset):
+                self.client = Client()
+                self.kc.claims = {claim: int(time.time()) + offset}
+                if accepted:
+                    self.kc.sign_in(self.client)
+                    self.assertEqual(self.signed_in_as(), "alice")
+                else:
+                    self.refused_sign_in(FAILED)
 
     def test_audience_list_with_us_accepted(self):
         self.kc.claims, self.kc.drop = {"aud": ["account", CLIENT_ID]}, ("azp",)
