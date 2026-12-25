@@ -1,0 +1,76 @@
+import os
+
+from django.core.exceptions import ImproperlyConfigured
+from django.test import SimpleTestCase
+
+from dojo_keycloak.conf import REQUIRED, activate
+
+SAMPLE = os.path.join(os.path.dirname(__file__), "sample_group_map.yml")
+ENV = {
+    "DD_KEYCLOAK_ENABLED": "true",
+    "DD_KEYCLOAK_ISSUER": "https://kc.example/realms/corp/",
+    "DD_KEYCLOAK_INTERNAL_URL": "http://keycloak:8080/realms/corp",
+    "DD_KEYCLOAK_CLIENT_ID": "defectdojo",
+    "DD_KEYCLOAK_CLIENT_SECRET": "s3cret",
+    "DD_KEYCLOAK_GROUP_MAP": SAMPLE,
+}
+
+
+def make_ns():
+    return {
+        "INSTALLED_APPS": ("a", "b"),
+        "MIDDLEWARE": ["m"],
+        "AUTHENTICATION_BACKENDS": ("x",),
+        "LOGIN_EXEMPT_URLS": ("^u",),
+    }
+
+
+class ConfTest(SimpleTestCase):
+    def test_disabled_changes_only_installed_apps(self):
+        for env in ({}, {"DD_KEYCLOAK_ENABLED": "false"}, {**ENV, "DD_KEYCLOAK_ENABLED": "no"}):
+            ns = make_ns()
+            activate(ns, env)
+            self.assertEqual(ns["INSTALLED_APPS"], ("a", "b", "dojo_keycloak"))
+            self.assertEqual(ns["MIDDLEWARE"], ["m"])
+            self.assertEqual(ns["AUTHENTICATION_BACKENDS"], ("x",))
+            self.assertEqual(ns["LOGIN_EXEMPT_URLS"], ("^u",))
+            self.assertFalse([k for k in ns if k.startswith(("OIDC_", "KEYCLOAK_"))])
+
+    def test_app_added_once(self):
+        ns = make_ns()
+        activate(ns, {})
+        activate(ns, {})
+        self.assertEqual(ns["INSTALLED_APPS"].count("dojo_keycloak"), 1)
+
+    def test_missing_required_names_the_variable(self):
+        for name in REQUIRED:
+            with self.subTest(name=name), self.assertRaises(ImproperlyConfigured) as cm:
+                activate(make_ns(), {**ENV, name: ""})
+            self.assertIn(name, str(cm.exception))
+
+    def test_invalid_map_names_setting(self):
+        with self.assertRaises(ImproperlyConfigured) as cm:
+            activate(make_ns(), {**ENV, "DD_KEYCLOAK_GROUP_MAP": "/nonexistent.yml"})
+        self.assertIn("DD_KEYCLOAK_GROUP_MAP", str(cm.exception))
+
+    def test_enabled_settings(self):
+        ns = make_ns()
+        activate(ns, ENV)
+        base = "/protocol/openid-connect/"
+        self.assertEqual(ns["OIDC_OP_AUTHORIZATION_ENDPOINT"], "https://kc.example/realms/corp" + base + "auth")
+        self.assertEqual(ns["OIDC_OP_TOKEN_ENDPOINT"], "http://keycloak:8080/realms/corp" + base + "token")
+        self.assertEqual(ns["OIDC_OP_USER_ENDPOINT"], "http://keycloak:8080/realms/corp" + base + "userinfo")
+        self.assertEqual(ns["OIDC_OP_JWKS_ENDPOINT"], "http://keycloak:8080/realms/corp" + base + "certs")
+        self.assertEqual((ns["OIDC_RP_SIGN_ALGO"], ns["OIDC_USE_PKCE"], ns["OIDC_TIMEOUT"]), ("RS256", True, 10))
+        self.assertEqual(ns["OIDC_RP_SCOPES"], "openid email profile")
+        self.assertEqual(ns["OIDC_RP_CLIENT_ID"], "defectdojo")
+        self.assertIs(ns["OIDC_VERIFY_SSL"], True)
+        self.assertEqual(ns["KEYCLOAK_ISSUER"], "https://kc.example/realms/corp")
+        self.assertTrue(ns["KEYCLOAK_GROUP_MAP"].is_staff(["dojo-admins"]))
+
+    def test_internal_defaults_to_issuer_and_ca_bundle(self):
+        env = {k: v for k, v in ENV.items() if k != "DD_KEYCLOAK_INTERNAL_URL"}
+        ns = make_ns()
+        activate(ns, {**env, "DD_KEYCLOAK_CA_BUNDLE": "/ca.pem"})
+        self.assertEqual(ns["OIDC_OP_TOKEN_ENDPOINT"], "https://kc.example/realms/corp/protocol/openid-connect/token")
+        self.assertEqual(ns["OIDC_VERIFY_SSL"], "/ca.pem")

@@ -7,7 +7,7 @@
 #
 # Hardening (0 fixable HIGH/CRITICAL, see AGENTS.md §8):
 #   * Debian packages upgraded to the latest security patches
-#   * mozilla-django-oidc added for Keycloak sign-in (requirements-security.txt)
+#   * Keycloak add-on (keycloak/) and mozilla-django-oidc added for Keycloak sign-in (requirements-security.txt)
 #   * pip removed at the end: its vendored libraries are the only findings left
 # Upstream WORKDIR, ENTRYPOINT, CMD and entrypoint scripts are kept unchanged.
 #
@@ -45,6 +45,12 @@ RUN set -eux; \
     pip install --no-cache-dir --no-deps --only-binary=:all: --disable-pip-version-check \
         -r /tmp/requirements-security.txt; \
     rm -rf /root/.cache /tmp/requirements-security.txt
+
+# The Keycloak add-on (sign-in is off unless DD_KEYCLOAK_ENABLED=true). The
+# checks below run with it disabled, but the app is installed, so
+# makemigrations --check covers its migration.
+COPY keycloak/dojo_keycloak /app/dojo_keycloak
+COPY keycloak/local_settings.py /app/dojo/settings/local_settings.py
 
 # Checks. The settings need a secret key, an AES key and a database URL to
 # load; nothing here connects to the database. Values exist only for this RUN.
