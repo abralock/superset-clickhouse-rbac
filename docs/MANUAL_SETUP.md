@@ -242,7 +242,7 @@ existing rule keeps working.
       `dd_sync/` next to the DAG file and fix the import in `defectdojo_clickhouse_sync.py`.
       Also needed: Airflow 2.10 or 3.x, and DefectDojo 2.40 or 3.x (API v2); the DAG uses only the standard library and `requests`.
 
-DefectDojo vocabulary: **Product Type** = product suite, **Product**, **Engagement** = repo, **Test type** =
+DefectDojo vocabulary: **Product Type** = product suite, **Product** = one repo (`<suite>:<repo>`), **Engagement** = the repo's source system, **Test type** =
 defect type.
 
 ### 1. Run the ClickHouse migration
@@ -349,13 +349,13 @@ see AGENTS.md §9.
      `found_at` needs a window, and it should end at `now` (`setup_rbac.py` uses `90 days ago : now`).
    - Save it and add it to the dashboard.
 6. Optional native filters: **Product** (child of Product suite), **Source** (`source`, the repo's source
-   system from the Engagement name prefix `gitlab:` / `azure:`; on an existing dataset first click **Sync columns from source**
+   system from the Engagement name `gitlab` / `azure`; on an existing dataset first click **Sync columns from source**
    after `make migrate`) and **Defect type**. Optional big number
    "Marked false positive (last 30 days)": `COUNT(*)` with `status = 'false_positive'` and `last_status_update`
    in the last 30 days.
 
 Known behaviour (accepted risk, AGENTS.md §8): HTML rendering applies to **every** column of the table, not only
-the link. `title`, `product` (Product name), `repo` (Engagement name), `source` (a finding tag, for repos without a name prefix) and `defect_type` (Test type
+the link. `title`, `product` (Product name), `repo` (from the Product or Engagement name), `source` (fixed values from the Engagement name, or a finding tag) and `defect_type` (Test type
 name) come from DefectDojo, where users with Writer rights (2.40) or members of the Product Type (3.x), and imported scanner reports, control them. The sanitiser removes
 scripts and event handlers, but `<a href>` links and `<img src>` images survive, so such a user can show a link
 or a remote image to every viewer of that division. Turning rendering off would also kill the review link.

@@ -136,21 +136,28 @@ def throwaway_finding(dd, ptypes, suite="gateway", test=None, found=None):
     return f["id"]
 
 
-def throwaway_repo(dd, ptypes, tag, repo):
-    """A new Product (in gateway) with one Engagement named `repo` and one Trivy Test.
-    The caller deletes the Product (`delete_product`)."""
+def throwaway_engagement(dd, product, name):
+    """An Engagement called `name` in `product`, with one Trivy Test."""
     today = date.today().isoformat()
-    product = dd.post_json("products/", {
-        "name": "e2e-throwaway-%s" % tag, "prod_type": ptypes["gateway"],
-        "description": "Created and deleted by tests/integration/test_e2e_sync.py"})
     eng = dd.post_json("engagements/", {
-        "name": repo, "product": product["id"], "engagement_type": "CI/CD",
-        "status": "In Progress", "target_start": today, "target_end": today})
+        "name": name, "product": product["id"], "engagement_type": "CI/CD",
+        "status": "In Progress", "target_start": today, "target_end": today,
+        "deduplication_on_engagement": True})
     test_type = next(t for t in dd.list("test_types/", name="Trivy Scan")
                      if t["name"] == "Trivy Scan")
     test = dd.post_json("tests/", {
         "engagement": eng["id"], "test_type": test_type["id"], "title": "Trivy Scan",
         "target_start": today + "T00:00:00Z", "target_end": today + "T00:00:00Z"})
+    return eng, test
+
+
+def throwaway_repo(dd, ptypes, tag, repo, product_name=None):
+    """A new Product (in gateway) with one Engagement named `repo` and one Trivy Test.
+    The caller deletes the Product (`delete_product`)."""
+    product = dd.post_json("products/", {
+        "name": product_name or "e2e-throwaway-%s" % tag, "prod_type": ptypes["gateway"],
+        "description": "Created and deleted by tests/integration/test_e2e_sync.py"})
+    eng, test = throwaway_engagement(dd, product, repo)
     return product, eng, test
 
 
@@ -297,17 +304,55 @@ def test_dashboard_time_range_keeps_today_and_old_findings(dd, ptypes, ss_admin,
 
 
 def test_seeded_repos_have_one_source():
-    """The seed names every repo gitlab:<repo> or azure:<repo>; source follows the prefix."""
-    rows = ch_query("SELECT repo, groupUniqArray(source) AS s FROM %s GROUP BY repo" % VIEW)
+    """The seed names every Product <suite>:<repo> and its one Engagement gitlab or azure:
+    repo is the Product name without the suite, source the Engagement."""
+    rows = ch_query("SELECT product_suite, product, repo, groupUniqArray(source) AS s FROM %s "
+                    "GROUP BY product_suite, product, repo" % VIEW)
     assert rows
-    want = {"gitlab": "gitlab", "azure": "azure-devops"}
-    bad = [r for r in rows if r["s"] != [want.get(r["repo"].split(":")[0])]]
+    bad = [r for r in rows if r["product"] != "%s:%s" % (r["product_suite"], r["repo"])
+           or r["s"] not in (["gitlab"], ["azure-devops"])]
     assert not bad, bad[:5]
     assert {r["s"][0] for r in rows} == {"gitlab", "azure-devops"}
 
 
+def test_one_repo_in_two_source_systems(dd, ptypes, ds_id):
+    """Product = <suite>:<repo> with the Engagements gitlab and azure: both findings carry the
+    same repo, taken from the Product name, and each its own source."""
+    tag = uuid.uuid4().hex[:8]
+    repo = "e2e-throwaway-%s" % tag
+    product, _, test = throwaway_repo(dd, ptypes, tag, "gitlab", product_name="gateway:" + repo)
+    deleted = False
+    try:
+        in_gitlab = throwaway_finding(dd, ptypes, test=test)
+        _, azure_test = throwaway_engagement(dd, product, "Azure")  # the case does not matter
+        in_azure = throwaway_finding(dd, ptypes, test=azure_test)
+        run_sync("incremental")
+        rows = ch_query("SELECT finding_id, product, repo, source, division FROM %s "
+                        "WHERE finding_id IN (%d, %d)" % (VIEW, in_gitlab, in_azure))
+        assert {r["finding_id"]: (r["product"], r["repo"], r["source"], r["division"])
+                for r in rows} == {
+            in_gitlab: ("gateway:" + repo, repo, "gitlab", "payments"),
+            in_azure: ("gateway:" + repo, repo, "azure-devops", "payments")}
+
+        # The dashboard's Source filter tells the two apart, under RLS.
+        by_repo = [{"col": "repo", "op": "==", "val": repo},
+                   {"col": "source", "op": "==", "val": "azure-devops"}]
+        rows = superset_query("payments_manager", ds_id, ["finding_id"], filters=by_repo)
+        assert [r["finding_id"] for r in rows] == [in_azure], rows
+
+        delete_product(dd, product)
+        deleted = True
+        run_sync("full")
+        assert view_row(in_gitlab) == [] and view_row(in_azure) == []
+    finally:
+        if not deleted:
+            delete_product(dd, product)
+            run_sync("full")
+
+
 def test_source_from_name_prefix_then_tag(dd, ptypes, ds_id):
-    """No prefix: the scm tag is used. Prefix added (a rename): the prefix wins over the tag."""
+    """The earlier layout, Engagement = repo. No prefix: the scm tag is used. Prefix added
+    (a rename): the prefix wins over the tag."""
     tag = uuid.uuid4().hex[:8]
     repo = "e2e-throwaway-%s-repo" % tag
     product, eng, test = throwaway_repo(dd, ptypes, tag, repo)
