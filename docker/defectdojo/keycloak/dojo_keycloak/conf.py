@@ -11,6 +11,9 @@ from . import group_map
 
 APP = "dojo_keycloak"
 BACKEND = "dojo_keycloak.backend.KeycloakBackend"
+AUTH_MIDDLEWARE = "django.contrib.auth.middleware.AuthenticationMiddleware"
+SESSION_LIMIT_MIDDLEWARE = "dojo_keycloak.middleware.KeycloakSessionLimitMiddleware"
+MAX_SESSION_SECONDS = 43200  # 12 hours from sign-in, whatever the activity
 TEMPLATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
 REQUIRED = ["DD_KEYCLOAK_ISSUER", "DD_KEYCLOAK_CLIENT_ID", "DD_KEYCLOAK_CLIENT_SECRET", "DD_KEYCLOAK_GROUP_MAP"]
 
@@ -21,6 +24,26 @@ def _oidc(base: str, name: str) -> str:
 
 def _with(values, value) -> tuple:
     return tuple(values) if value in values else (*values, value)
+
+
+def _ca_bundle(path: str):
+    """The value for `requests`' verify: the bundle, or True for the system's own certificates."""
+    if not path:
+        return True
+    try:
+        with open(path, "rb"):
+            return path
+    except OSError as exc:
+        raise ImproperlyConfigured(f"DD_KEYCLOAK_CA_BUNDLE: cannot read {path}: {exc.strerror}") from exc
+
+
+def _with_session_limit(middleware) -> list:
+    """Directly after Django's authentication, so nothing sees the account of an expired session."""
+    middleware = [m for m in middleware if m != SESSION_LIMIT_MIDDLEWARE]
+    if AUTH_MIDDLEWARE not in middleware:
+        raise ImproperlyConfigured(f"MIDDLEWARE does not hold {AUTH_MIDDLEWARE}; Keycloak sessions cannot be limited")
+    middleware.insert(middleware.index(AUTH_MIDDLEWARE) + 1, SESSION_LIMIT_MIDDLEWARE)
+    return middleware
 
 
 def activate(ns: dict, environ=None) -> None:
@@ -52,13 +75,14 @@ def activate(ns: dict, environ=None) -> None:
     ns["OIDC_RP_SCOPES"] = "openid email profile"
     ns["OIDC_USE_PKCE"] = True
     ns["OIDC_TIMEOUT"] = 10
-    ns["OIDC_VERIFY_SSL"] = env.get("DD_KEYCLOAK_CA_BUNDLE", "").strip() or True
+    ns["OIDC_VERIFY_SSL"] = _ca_bundle(env.get("DD_KEYCLOAK_CA_BUNDLE", "").strip())
     ns["KEYCLOAK_ISSUER"] = issuer
     ns["KEYCLOAK_GROUP_MAP"] = path  # the file path; it is read again at sign-in
     ns["KEYCLOAK_BUTTON_TEXT"] = env.get("DD_KEYCLOAK_BUTTON_TEXT", "").strip() or "Login with Keycloak"
 
     # Local accounts keep working: the password backend stays first.
     ns["AUTHENTICATION_BACKENDS"] = _with(ns["AUTHENTICATION_BACKENDS"], BACKEND)
+    ns["MIDDLEWARE"] = _with_session_limit(ns["MIDDLEWARE"])
     # The only two pages of the add-on that open without a login. dojo/middleware.py
     # matches these against the path without its leading slash. The URLs themselves
     # are added in apps.py, since views cannot be imported here.

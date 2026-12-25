@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -347,6 +349,9 @@ class TokenTest(SignInTestCase):
             "keys not JSON": {"jwks_answer": answer(200, "<html></html>")},
             "502 from a proxy": {"token_answer": answer(502, f"<html>{CODE}</html>")},
             "not JSON": {"token_answer": answer(200, f"<html>{CODE}</html>")},
+            # What `requests` raises for a CA bundle that went missing after the start.
+            "CA bundle gone": {"token_answer": OSError(f"invalid path: {CODE}")},
+            "keys, CA bundle gone": {"jwks_answer": OSError(f"invalid path: {CODE}")},
         }.items():
             with self.subTest(name=name):
                 self.client = Client()
@@ -446,10 +451,14 @@ class RequestTest(SignInTestCase):
             self.assertGreaterEqual(len(params[name]), 32, name)
 
     def test_code_exchange_sends_verifier_and_secret(self):
-        self.kc.sign_in(self.client)
+        params = self.kc.begin(self.client)
+        self.kc.finish(self.client, params)
         sent = self.kc.token_requests[0]
         self.assertEqual((sent["data"]["code"], sent["data"]["client_secret"]), (CODE, "test-secret"))
-        self.assertGreaterEqual(len(sent["data"]["code_verifier"]), 43)
+        verifier = sent["data"]["code_verifier"]
+        self.assertGreaterEqual(len(verifier), 43)
+        hashed = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        self.assertEqual(hashed, params["code_challenge"])
         self.assertEqual((sent["timeout"], sent["verify"]), (10, True))
 
     def test_only_signin_urls_are_public(self):
@@ -529,8 +538,13 @@ PROBE = """
 import json, django
 django.setup()
 from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.core.exceptions import PermissionDenied
+from django.db import transaction
 from django.test import Client
 from django.urls import NoReverseMatch, reverse
+from dojo_keycloak.models import KeycloakIdentity
+from rest_framework.authtoken.models import Token
 client = Client(SERVER_NAME="localhost")
 def where(path):
     response = client.get(path)
@@ -539,9 +553,19 @@ try:
     callback = reverse("oidc_authentication_callback")
 except NoReverseMatch:
     callback = None
+with transaction.atomic():  # rolled back
+    user = get_user_model().objects.create(username="linked")
+    KeycloakIdentity.objects.create(user=user, issuer="i", sub="s")
+    try:
+        Token.objects.create(user=user)
+        token = "created"
+    except PermissionDenied:
+        token = "refused"
+    transaction.set_rollback(True)
 page = client.get(settings.LOGIN_URL).content.decode() if not settings.URL_PREFIX else ""
 print("PROBE" + json.dumps({
     "callback": callback, "backends": list(settings.AUTHENTICATION_BACKENDS),
+    "middleware": [m for m in settings.MIDDLEWARE if "keycloak" in m], "token": token,
     "button": "oidc" in page or "Keycloak" in page, "form": page.count('name="password"'),
     "root": where("/oidc/authenticate/"), "prefixed": where("/dojo/oidc/authenticate/"),
 }))
@@ -560,15 +584,17 @@ class OtherSettingsTest(TestCase):
         self.assertTrue(lines, done.stderr[-3000:])
         return json.loads(lines[0].removeprefix("PROBE"))
 
-    def test_disabled_changes_nothing(self):
+    def test_disabled_leaves_only_the_token_guard(self):
         found = self.probe(DD_KEYCLOAK_ENABLED="false")
         self.assertIsNone(found["callback"])
         self.assertEqual(found["backends"], ["django.contrib.auth.backends.ModelBackend"])
         self.assertEqual((found["button"], found["form"]), (False, 1))
+        self.assertEqual((found["middleware"], found["token"]), ([], "refused"))
         self.assertEqual(found["root"], [302, "/login?next=/oidc/authenticate/"])
 
     def test_url_prefix(self):
         found = self.probe(DD_URL_PREFIX="dojo/")
+        self.assertEqual(found["middleware"], ["dojo_keycloak.middleware.KeycloakSessionLimitMiddleware"])
         self.assertEqual(found["callback"], "/dojo/oidc/callback/")
         self.assertEqual(found["prefixed"][0], 302)
         self.assertTrue(found["prefixed"][1].startswith(ISSUER), found["prefixed"][1])

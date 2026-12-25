@@ -3,7 +3,6 @@ import re
 import time
 
 import jwt
-import requests
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.sessions.backends.base import UpdateError
@@ -48,8 +47,10 @@ class KeycloakCallbackView(OIDCAuthenticationCallbackView):
             return self.refuse(FAILED, str(exc))
         except jwt.PyJWTError as exc:
             return self.refuse(FAILED, f"the ID token is not valid ({type(exc).__name__})")
-        except requests.RequestException as exc:
-            status = getattr(exc.response, "status_code", None)
+        except OSError as exc:
+            # Every requests.RequestException is an OSError. A plain one comes from
+            # `requests` too, when the CA bundle has gone missing.
+            status = getattr(getattr(exc, "response", None), "status_code", None)
             reason = f"request to Keycloak failed ({type(exc).__name__}, HTTP status {status})"
             # 4xx: Keycloak is there and rejects the code or our client.
             return self.refuse(FAILED if status and 400 <= status < 500 else UNAVAILABLE, reason)

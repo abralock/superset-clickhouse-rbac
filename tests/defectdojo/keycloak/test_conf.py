@@ -1,11 +1,14 @@
 import os
 import re
+import tempfile
 
 from django.core.exceptions import ImproperlyConfigured
 from django.test import SimpleTestCase
 
 from dojo_keycloak.conf import REQUIRED, activate
 
+AUTH = "django.contrib.auth.middleware.AuthenticationMiddleware"
+LIMIT = "dojo_keycloak.middleware.KeycloakSessionLimitMiddleware"
 SAMPLE = os.path.join(os.path.dirname(__file__), "sample_group_map.yml")
 ENV = {
     "DD_KEYCLOAK_ENABLED": "true",
@@ -20,7 +23,7 @@ ENV = {
 def make_ns():
     return {
         "INSTALLED_APPS": ("a", "b"),
-        "MIDDLEWARE": ["m"],
+        "MIDDLEWARE": ["m", AUTH, "n"],
         "AUTHENTICATION_BACKENDS": ("x",),
         "LOGIN_EXEMPT_URLS": ("^u",),
         "URL_PREFIX": "",
@@ -34,7 +37,7 @@ class ConfTest(SimpleTestCase):
             ns = make_ns()
             activate(ns, env)
             self.assertEqual(ns["INSTALLED_APPS"], ("a", "b", "dojo_keycloak"))
-            self.assertEqual(ns["MIDDLEWARE"], ["m"])
+            self.assertEqual(ns["MIDDLEWARE"], ["m", AUTH, "n"])
             self.assertEqual(ns["AUTHENTICATION_BACKENDS"], ("x",))
             self.assertEqual(ns["LOGIN_EXEMPT_URLS"], ("^u",))
             self.assertEqual(ns["_DOJO_TEMPLATE_DIRS"], ["dojo/templates"])
@@ -77,9 +80,30 @@ class ConfTest(SimpleTestCase):
     def test_internal_defaults_to_issuer_and_ca_bundle(self):
         env = {k: v for k, v in ENV.items() if k != "DD_KEYCLOAK_INTERNAL_URL"}
         ns = make_ns()
-        activate(ns, {**env, "DD_KEYCLOAK_CA_BUNDLE": "/ca.pem"})
+        activate(ns, {**env, "DD_KEYCLOAK_CA_BUNDLE": f" {SAMPLE} "})  # any readable file
         self.assertEqual(ns["OIDC_OP_TOKEN_ENDPOINT"], "https://kc.example/realms/corp/protocol/openid-connect/token")
-        self.assertEqual(ns["OIDC_VERIFY_SSL"], "/ca.pem")
+        self.assertEqual(ns["OIDC_VERIFY_SSL"], SAMPLE)
+
+    def test_missing_or_unreadable_ca_bundle_names_setting(self):
+        with tempfile.NamedTemporaryFile() as unreadable:
+            os.chmod(unreadable.name, 0)
+            for path in ("/nonexistent.pem", os.path.dirname(SAMPLE), unreadable.name):
+                with self.subTest(path=path), self.assertRaises(ImproperlyConfigured) as cm:
+                    activate(make_ns(), {**ENV, "DD_KEYCLOAK_CA_BUNDLE": path})
+                self.assertIn("DD_KEYCLOAK_CA_BUNDLE", str(cm.exception))
+                self.assertIn(path, str(cm.exception))
+
+    def test_session_limit_follows_authentication(self):
+        for kind in (list, tuple):
+            ns = {**make_ns(), "MIDDLEWARE": kind(["m", AUTH, "n"])}
+            activate(ns, ENV)
+            activate(ns, ENV)
+            self.assertEqual(list(ns["MIDDLEWARE"]), ["m", AUTH, LIMIT, "n"])
+
+    def test_no_authentication_middleware_stops_startup(self):
+        with self.assertRaises(ImproperlyConfigured) as cm:
+            activate({**make_ns(), "MIDDLEWARE": ["m", "n"]}, ENV)
+        self.assertIn(AUTH, str(cm.exception))
 
     def test_enabled_hooks(self):
         ns = {**make_ns(), "URL_PREFIX": "a.b/"}
