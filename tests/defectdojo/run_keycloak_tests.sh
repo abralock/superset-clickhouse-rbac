@@ -22,7 +22,7 @@ name="ddkc-$$-$RANDOM"
 net="$name-net"
 db="$name-db"
 cleanup() {
-    docker rm -f "$name-app" "$db" >/dev/null 2>&1 || true
+    docker rm -fv "$name-app" "$db" >/dev/null 2>&1 || true
     docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT

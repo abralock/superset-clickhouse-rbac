@@ -63,7 +63,7 @@ overlay="$name-overlay"
 webhook_image="mccutchen/go-httpbin:2.18.3@sha256:3992f3763e9ce5a4307eae0a869a78b4df3931dc8feba74ab823dd2444af6a6b"
 
 cleanup() {
-    docker rm -f "$app" "$web" "$db" >/dev/null 2>&1 || true
+    docker rm -fv "$app" "$web" "$db" >/dev/null 2>&1 || true
     docker network rm "$net" >/dev/null 2>&1 || true
     docker rmi "$overlay" >/dev/null 2>&1 || true
 }
