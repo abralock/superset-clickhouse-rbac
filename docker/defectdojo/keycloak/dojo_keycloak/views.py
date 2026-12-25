@@ -3,13 +3,14 @@ import re
 import time
 
 import jwt
+import requests
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.sessions.backends.base import UpdateError
 from django.core.exceptions import SuspiciousOperation
 from django.http import HttpResponseRedirect
 from django.shortcuts import resolve_url
-from mozilla_django_oidc.views import OIDCAuthenticationCallbackView
+from mozilla_django_oidc.views import OIDCAuthenticationCallbackView, OIDCAuthenticationRequestView
 
 from .backend import FAILED, SignInRefused
 
@@ -17,9 +18,36 @@ logger = logging.getLogger(__name__)
 
 EXPIRED = "Sign-in expired, please try again"
 UNAVAILABLE = "Keycloak is not available, try again or use a local login"
+CHECK_TIMEOUT = 4  # seconds, for connecting and again for reading
 
 
-class KeycloakCallbackView(OIDCAuthenticationCallbackView):
+class RefusingView:
+    def refuse(self, message, reason):
+        logger.warning("Keycloak sign-in refused: %s", reason)
+        messages.error(self.request, message, extra_tags="alert-danger")
+        return HttpResponseRedirect(resolve_url(settings.LOGIN_URL))
+
+
+class KeycloakRequestView(RefusingView, OIDCAuthenticationRequestView):
+    """Sends the browser to Keycloak, unless Keycloak does not answer.
+
+    Without the check the person would end on the browser's own "cannot connect"
+    page, with no hint that a local login still works. A 4xx is left to Keycloak's
+    own pages: it is there, and explains better what is wrong.
+    """
+
+    def get(self, request):
+        try:
+            status = requests.get(settings.OIDC_OP_JWKS_ENDPOINT, verify=settings.OIDC_VERIFY_SSL,
+                                  timeout=CHECK_TIMEOUT).status_code
+        except OSError as exc:  # see KeycloakCallbackView
+            return self.refuse(UNAVAILABLE, f"Keycloak does not answer ({type(exc).__name__})")
+        if status >= 500:
+            return self.refuse(UNAVAILABLE, f"Keycloak does not answer (HTTP status {status})")
+        return super().get(request)
+
+
+class KeycloakCallbackView(RefusingView, OIDCAuthenticationCallbackView):
     """Where Keycloak sends the browser back to.
 
     Every failure ends on the login page with a message. It never touches the
@@ -66,8 +94,3 @@ class KeycloakCallbackView(OIDCAuthenticationCallbackView):
 
     def login_failure(self):
         return self.refuse(FAILED, "the callback had no code")
-
-    def refuse(self, message, reason):
-        logger.warning("Keycloak sign-in refused: %s", reason)
-        messages.error(self.request, message, extra_tags="alert-danger")
-        return HttpResponseRedirect(resolve_url(settings.LOGIN_URL))

@@ -1,7 +1,8 @@
 """A stand-in for Keycloak: signs ID tokens and answers the token and key requests.
 
-`FakeKeycloak.patch()` replaces the `requests` module the OIDC library uses, so no
-test opens a network connection.
+`FakeKeycloak.patch()` replaces the `requests` module the OIDC library uses, and
+`patch_check()` the request our sign-in view makes itself, so no test opens a network
+connection.
 """
 import time
 from unittest import mock
@@ -37,7 +38,8 @@ class FakeKeycloak:
         self.drop = ()  # claims to leave out of the next token
         self.token_answer = None  # overrides the token endpoint: a Response or an exception
         self.jwks_answer = None  # the same for the key endpoint
-        self.token_requests = []
+        self.check_answer = None  # the same for the check before the browser is sent to Keycloak
+        self.token_requests, self.checks = [], []
         self.nonce = None
 
     def patch(self):
@@ -45,6 +47,9 @@ class FakeKeycloak:
         http.post.side_effect = self._post
         http.get.side_effect = self._get
         return mock.patch("mozilla_django_oidc.auth.requests", http)
+
+    def patch_check(self):
+        return mock.patch("requests.get", side_effect=self._check)
 
     def id_token(self):
         now = int(time.time())
@@ -71,6 +76,12 @@ class FakeKeycloak:
         if self.jwks_answer is not None:
             return self.jwks_answer
         return answer(200, self.jwks())
+
+    def _check(self, url, **kwargs):
+        self.checks.append({"url": url, **kwargs})
+        if isinstance(self.check_answer, Exception):
+            raise self.check_answer
+        return answer(200, self.jwks()) if self.check_answer is None else self.check_answer
 
     @staticmethod
     def jwks(**extra):

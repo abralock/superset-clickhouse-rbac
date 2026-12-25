@@ -36,9 +36,9 @@ SECRETS = (CODE, "test-secret", "opaque-access-token", "eyJ")
 class SignInTestCase(TestCase):
     def setUp(self):
         self.kc = FakeKeycloak()
-        patcher = self.kc.patch()
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (self.kc.patch(), self.kc.patch_check()):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         for name in ["gateway", "billing", "fraud", "storefront", "loyalty"]:
             Product_Type.objects.create(name=name)
 
@@ -450,6 +450,35 @@ class RequestTest(SignInTestCase):
         for name in ("code_challenge", "state", "nonce"):
             self.assertGreaterEqual(len(params[name]), 32, name)
 
+    def test_keycloak_unreachable_before_the_redirect(self):
+        # The browser would otherwise end on its own "cannot connect" page.
+        local = User.objects.create_user("local")
+        self.client.force_login(local, backend="django.contrib.auth.backends.ModelBackend")
+        for name, check_answer in {
+            "connection": requests.ConnectionError(f"refused {CODE}"), "timeout": requests.Timeout("slow"),
+            "503": answer(503, CODE), "CA bundle gone": OSError(f"invalid path: {CODE}"),
+        }.items():
+            with self.subTest(name=name):
+                self.kc.check_answer = check_answer
+                with self.assertLogs("dojo_keycloak.views", "WARNING") as logs:
+                    response = self.client.get("/oidc/authenticate/", {"next": "/finding"})
+                self.assertRedirects(response, "/login", fetch_redirect_response=False)
+                self.assertEqual([str(m) for m in get_messages(response.wsgi_request)][-1], UNAVAILABLE)
+                self.assertNotIn(CODE, logs.output[0])
+                self.assertNotIn("oidc_states", self.client.session)
+                self.assertEqual(self.signed_in_as(), "local")
+
+    @override_settings(OIDC_OP_JWKS_ENDPOINT="http://internal/certs", OIDC_VERIFY_SSL="/ca.pem")
+    def test_check_before_the_redirect(self):
+        # Asked where the server reaches Keycloak, and answered well within 10 seconds
+        # (`requests` counts the timeout for connecting and for reading separately).
+        self.kc.begin(self.client)
+        self.assertEqual(self.kc.checks, [{"url": "http://internal/certs", "verify": "/ca.pem", "timeout": 4}])
+
+    def test_client_error_of_the_check_is_left_to_keycloak(self):
+        self.kc.check_answer = answer(404, "Realm does not exist")
+        self.kc.begin(self.client)
+
     def test_code_exchange_sends_verifier_and_secret(self):
         params = self.kc.begin(self.client)
         self.kc.finish(self.client, params)
@@ -535,7 +564,8 @@ class AfterFormTest(SimpleTestCase):
 
 
 PROBE = """
-import json, django
+import json, django, requests
+from unittest import mock
 django.setup()
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -546,6 +576,7 @@ from django.urls import NoReverseMatch, reverse
 from dojo_keycloak.models import KeycloakIdentity
 from rest_framework.authtoken.models import Token
 client = Client(SERVER_NAME="localhost")
+requests.get = lambda url, **kwargs: mock.Mock(status_code=200)  # Keycloak answers
 def where(path):
     response = client.get(path)
     return [response.status_code, response.headers.get("Location", "")]
