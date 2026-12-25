@@ -144,7 +144,7 @@ tests/unit, tests/integration     unit tests (no stack) and end-to-end tests (st
                                   test_keycloak_login.py: real sign-ins through the test Keycloak (`make test-keycloak`)
 tests/defectdojo/                 run_unittests.sh (DefectDojo's own unit tests in an image, extended by Dockerfile.unittests),
                                   compare_unittests.py (diff against the baseline), run_keycloak_tests.sh + keycloak/ (add-on tests)
-tests/fixtures/defectdojo-unittest-baseline-3.6.201.txt   ids of the tests that fail on the upstream image (§8)
+tests/fixtures/defectdojo-unittest-baseline-3.6.201.txt   ids of the tests that fail on the upstream image: empty, none fails (§8)
 tests/perf/view_bench.sh          benchmark of the view at 1M/5M findings (not run in CI)
 superset/rbac.yaml                *** the access model: divisions, roles, users ***
 superset/setup_rbac.py            applies rbac.yaml to Superset (idempotent); also builds the dashboard
