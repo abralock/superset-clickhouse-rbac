@@ -66,7 +66,9 @@ class ConfTest(SimpleTestCase):
         self.assertEqual(ns["OIDC_RP_CLIENT_ID"], "defectdojo")
         self.assertIs(ns["OIDC_VERIFY_SSL"], True)
         self.assertEqual(ns["KEYCLOAK_ISSUER"], "https://kc.example/realms/corp")
-        self.assertTrue(ns["KEYCLOAK_GROUP_MAP"].is_staff(["dojo-admins"]))
+        self.assertEqual(ns["KEYCLOAK_GROUP_MAP"], SAMPLE)
+        self.assertNotIn("KEYCLOAK_GROUP_MAP_PATH", ns)
+        self.assertEqual(ns["KEYCLOAK_BUTTON_TEXT"], "Login with Keycloak")
 
     def test_internal_defaults_to_issuer_and_ca_bundle(self):
         env = {k: v for k, v in ENV.items() if k != "DD_KEYCLOAK_INTERNAL_URL"}

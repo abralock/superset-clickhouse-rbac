@@ -35,3 +35,29 @@ class GroupMapTest(SimpleTestCase):
                 load(self._write(text))
         with self.assertRaises(GroupMapError):
             load("/nonexistent/map.yml")
+
+    def test_not_utf8(self):
+        fh = tempfile.NamedTemporaryFile("wb", suffix=".yml", delete=False)
+        fh.write(b"groups:\n  g: [\xff\xfe]\n")
+        fh.close()
+        self.addCleanup(os.unlink, fh.name)
+        with self.assertRaises(GroupMapError):
+            load(fh.name)
+
+    def test_wrong_types_not_treated_as_empty(self):
+        for text in ["groups: false\n", "groups: []\n", "staff_groups: 0\n", "staff_groups: {}\n", "groups: 0\n"]:
+            with self.subTest(text=text), self.assertRaises(GroupMapError):
+                load(self._write(text))
+
+    def test_empty_file_is_error(self):
+        for text in ["", "# nothing\n", "---\n", "{}\n"]:
+            with self.subTest(text=text), self.assertRaises(GroupMapError):
+                load(self._write(text))
+
+    def test_null_values_default(self):
+        m = load(self._write("staff_groups:\ngroups:\n  g: [a]\n"))
+        self.assertEqual(m.staff_groups, frozenset())
+
+    def test_duplicate_after_slash(self):
+        with self.assertRaises(GroupMapError):
+            load(self._write("groups:\n  g: [a]\n  /g: [b]\n"))

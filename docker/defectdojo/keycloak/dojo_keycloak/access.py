@@ -20,6 +20,7 @@ def apply_groups(identity: KeycloakIdentity, groups: Iterable[str], group_map: G
     is_superuser is never touched.
     """
     groups = list(groups)
+    identity = KeycloakIdentity.objects.select_for_update().select_related("user").get(pk=identity.pk)
     user = identity.user
     wanted_names = group_map.product_types_for(groups)
     found = {pt.name: pt for pt in Product_Type.objects.filter(name__in=wanted_names)}
@@ -46,6 +47,6 @@ def apply_groups(identity: KeycloakIdentity, groups: Iterable[str], group_map: G
             grant.delete()
 
     staff = group_map.is_staff(groups)
-    if user.is_staff != staff:
+    if user.is_staff != staff and not (user.is_superuser and not staff):
         user.is_staff = staff
         user.save(update_fields=["is_staff"])

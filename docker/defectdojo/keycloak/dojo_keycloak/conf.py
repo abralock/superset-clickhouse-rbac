@@ -31,7 +31,7 @@ def activate(ns: dict, environ=None) -> None:
     internal = (env.get("DD_KEYCLOAK_INTERNAL_URL", "").strip() or issuer).rstrip("/")
     path = env["DD_KEYCLOAK_GROUP_MAP"].strip()
     try:
-        gmap = group_map.load(path)
+        group_map.load(path)  # validate once at start
     except group_map.GroupMapError as exc:
         raise ImproperlyConfigured(f"DD_KEYCLOAK_GROUP_MAP: {exc}") from exc
 
@@ -47,8 +47,7 @@ def activate(ns: dict, environ=None) -> None:
     ns["OIDC_TIMEOUT"] = 10
     ns["OIDC_VERIFY_SSL"] = env.get("DD_KEYCLOAK_CA_BUNDLE", "").strip() or True
     ns["KEYCLOAK_ISSUER"] = issuer
-    ns["KEYCLOAK_GROUP_MAP"] = gmap
-    ns["KEYCLOAK_GROUP_MAP_PATH"] = path
-    ns["KEYCLOAK_BUTTON_TEXT"] = env.get("DD_KEYCLOAK_BUTTON_TEXT", "").strip() or "Sign in with Keycloak"
+    ns["KEYCLOAK_GROUP_MAP"] = path  # the file path; it is read again at sign-in
+    ns["KEYCLOAK_BUTTON_TEXT"] = env.get("DD_KEYCLOAK_BUTTON_TEXT", "").strip() or "Login with Keycloak"
     # Tasks 3 and 4 add AUTHENTICATION_BACKENDS, MIDDLEWARE, LOGIN_EXEMPT_URLS
     # and the template directory here, once their targets exist.
