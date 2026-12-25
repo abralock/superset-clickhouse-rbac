@@ -123,8 +123,10 @@ def throwaway_finding(dd, ptypes, suite="gateway", test=None, found=None):
 
     found: the finding's date (DefectDojo `date`, the dashboard's found_at); default today."""
     if test is None:
-        test = dd.get_json("tests/", engagement__product__prod_type=ptypes[suite],
-                           limit=1)["results"][0]
+        # Through a finding: 3.x has no Product Type filter on tests/ and answers 400 to unknown ones.
+        seeded = dd.get_json("findings/", test__engagement__product__prod_type=ptypes[suite],
+                             o="id", limit=1)["results"][0]
+        test = dd.get_json("tests/%d/" % seeded["test"])
     f = dd.post_json("findings/", {
         "test": test["id"], "found_by": [test["test_type"]],
         "title": "e2e throwaway %s" % uuid.uuid4().hex[:8], "severity": "Low",
