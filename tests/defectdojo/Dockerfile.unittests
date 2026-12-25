@@ -1,6 +1,6 @@
 # Unit-test overlay for a DefectDojo image: adds what the release image leaves out
-# (unittests/, tests/, docs/, docker/, requirements-dev.txt of the matching source
-# tag) and the test libraries. Never touches dojo/, so the code under test is the
+# (unittests/, tests/, docs/, docker/, scripts/, components/, requirements-dev.txt of
+# the matching source tag) and the test libraries. Never touches dojo/, so the code under test is the
 # image's own. Used by tests/defectdojo/run_unittests.sh, for the upstream image
 # and for the hardened one alike.
 #
@@ -20,6 +20,10 @@ COPY --from=source /tmp/dd-source/unittests/ /app/unittests/
 COPY --from=source /tmp/dd-source/tests/ /app/tests/
 COPY --from=source /tmp/dd-source/docs/ /app/docs/
 COPY --from=source /tmp/dd-source/docker/ /app/docker/
+COPY --from=source /tmp/dd-source/scripts/ /app/scripts/
+# The image has only an empty components/node_modules/, which the tag's directory does not
+# contain: this adds package.json, yarn.lock and tailwind.css and replaces nothing.
+COPY --from=source /tmp/dd-source/components/ /app/components/
 COPY --from=source /tmp/dd-source/requirements-dev.txt /app/requirements-dev.txt
 # The hardened image has no pip (removed on purpose); the upstream image has one,
 # and ensurepip is harmless there.

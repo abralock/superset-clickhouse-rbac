@@ -10,7 +10,9 @@
 # unique ids of the failing/erroring tests, one per line, normalised from Django's
 # `test_name (module.Class.test_name)` to `module.Class.test_name`
 # (a failing subTest keeps its description: `module.Class.test_name (param='v')`,
-# so a new failing subtest of a test that already fails is still new).
+# so a new failing subtest of a test that already fails is still new). Memory
+# addresses in a description (`<object object at 0x7f...>`) become ` at 0x...`,
+# or the same failure would count as new on every run.
 # The full suite output goes to OUTFILE.log. Prints the suite's summary line
 # (`Ran N tests in ...`) and the wall time.
 #
@@ -20,11 +22,12 @@
 # runner: `unittests.test_utils`.
 #
 # The image is first extended by Dockerfile.unittests (the release image has no
-# unittests/, tests/, docs/ or requirements-dev.txt; they come from the source tag,
-# checksum-verified, never dojo/). Environment as in upstream's unit-test CI
+# unittests/, tests/, docs/, scripts/, components/*.json|lock or requirements-dev.txt;
+# they come from the source tag, checksum-verified, never dojo/). Environment as in upstream's unit-test CI
 # (docker-compose.override.unit_tests_cicd.yml of 3.6.201): DD_DEBUG=True,
 # DD_LOG_LEVEL=ERROR, an in-process (memory) Celery broker, no cache backend,
-# DD_V3_FEATURE_LOCATIONS=False, no product-grade debounce, and a go-httpbin
+# DD_V3_FEATURE_LOCATIONS=False, DD_ALLOWED_HOSTS=* (upstream's docker-compose.yml
+# default, which the CI override inherits), no product-grade debounce, and a go-httpbin
 # container reachable as `webhook.endpoint` for the webhook notification tests.
 # Upstream CI bind-mounts the source checkout as a writable /app, and the suite
 # writes into it; in the image /app is owned by root, so the suite runs as root,
@@ -93,6 +96,7 @@ docker run --name "$app" --network "$net" \
     -e DD_SECRET_KEY=unit-tests-only-not-a-secret \
     -e DD_CREDENTIAL_AES_256_KEY=unit-tests-only-aes-key-00000000 \
     -e DD_DEBUG=True \
+    -e DD_ALLOWED_HOSTS='*' \
     -e DD_LOG_LEVEL=ERROR \
     -e DD_CELERY_BROKER_URL= \
     -e DD_CELERY_BROKER_SCHEME=memory \
@@ -120,7 +124,8 @@ end=$(date +%s)
 # The id is the first parenthesised group plus whatever follows it (a subTest
 # description). The log can contain binary bytes (parser test output): -a / LC_ALL=C.
 LC_ALL=C sed -n -E 's/^(FAIL|ERROR): [^ ]+ \(([^)]+)\)(.*)$/\2\3/p' "$log" \
-    | LC_ALL=C sed -E 's/[[:space:]]+$//' | LC_ALL=C sort -u >"$outfile"
+    | LC_ALL=C sed -E -e 's/[[:space:]]+$//' -e 's/ at 0x[0-9a-fA-F]+/ at 0x.../g' \
+    | LC_ALL=C sort -u >"$outfile"
 
 summary_lines=$(grep -a -E '^Ran [0-9]+ tests? in ' "$log" || true)
 phases=$(printf '%s' "$summary_lines" | grep -c . || true)
