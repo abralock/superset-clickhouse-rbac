@@ -47,12 +47,13 @@ def keycloak_outage():
     threads that the local login needs.
     """
     global _outage
-    known = _outage
-    if known and time.monotonic() < known[0]:
+    known, now = _outage, time.monotonic()
+    if known and now < known[0]:
         return known[1]
     if not _checking.acquire(blocking=False):
-        # Another request is asking. Until it knows more, the last answer counts.
-        return known[1] if known else None
+        # Another request is asking. Until it knows more, an outage counts that ended
+        # no longer ago than a check can take (CHECK_TIMEOUT applies twice).
+        return known[1] if known and now < known[0] + 2 * CHECK_TIMEOUT else None
     try:
         reason = _ask_keycloak()
         _outage = (time.monotonic() + OUTAGE_SECONDS, reason) if reason else None

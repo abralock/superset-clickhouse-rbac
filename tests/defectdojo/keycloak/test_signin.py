@@ -512,9 +512,12 @@ class RequestTest(SignInTestCase):
 
     def test_one_check_at_a_time(self):
         # A click that arrives while another one is waiting for Keycloak does not wait too.
-        for known, expected in {None: None, (0, "an earlier outage"): "an earlier outage"}.items():
-            with self.subTest(known=known):
-                views._outage, meanwhile = known, []
+        # The last outage counts for it, unless that is over for longer than a check can take.
+        longest_check = 2 * views.CHECK_TIMEOUT
+        for expired_ago, expected in {None: None, 1: "outage", longest_check - 1: "outage", longest_check: None}.items():
+            with self.subTest(expired_ago=expired_ago):
+                views._outage = None if expired_ago is None else (time.monotonic() - expired_ago, "outage")
+                meanwhile = []
 
                 def check(url, **kwargs):
                     if not meanwhile:
