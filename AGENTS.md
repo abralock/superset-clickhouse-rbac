@@ -28,7 +28,8 @@ DefectDojo. Built on:
 
 DefectDojo vocabulary used below (the same in 2.40 and 3.x): **Product Type** = product suite,
 **Product** = one repo of a suite, named `<suite>:<repo>`, **Engagement** = the repo's source system (`gitlab`, `azure`),
-**Test type** = defect type. (An earlier layout, Product = product and Engagement = repo, is still read: §5 "DefectDojo sync".)
+**Test type** = defect type. The pages of 3.6 say *Organization* for Product Type and *Asset* for Product; the API keeps
+the old names. (An earlier layout, Product = product and Engagement = repo, is still read: §5 "DefectDojo sync".)
 
 **The core requirement:** the company has **5 divisions**. Each person may only
 see scan results for the **product suites owned by their division**. A security
@@ -464,13 +465,14 @@ Type `gateway`. Each source system that holds the repo is one Engagement of that
   a Product to another Product Type, rename it too.
 - The same repo in GitLab and in Azure DevOps is two Engagements of one Product: same `repo`, two `source` values,
   and findings and false-positive decisions that never mix.
-- **Duplicates: set `deduplication_on_engagement=true`.** By default DefectDojo looks for duplicates in the whole
-  Product, and the sync removes duplicates from the dashboard: a finding that exists in both source systems would be
-  shown for one of them only. With the setting, DefectDojo compares inside the Engagement only
-  (read in the source: `dojo/finding/deduplication.py` in 3.6.201, `dojo/utils.py` in 2.40.3; no test here imports the
-  same report twice). The
-  import API stores it when it creates the Engagement; on an existing one set it on Edit Engagement or with
-  `PATCH /api/v2/engagements/<id>/` and `{"deduplication_on_engagement": true}`.
+- **Duplicates: set `deduplication_on_engagement=true`.** It matters when duplicate detection is on in DefectDojo (System
+  Settings → *Deduplicate findings*; **off** by default). DefectDojo then compares across the whole Product and marks
+  the second copy as a duplicate, and the sync removes duplicates from the dashboard: a finding that exists in both
+  source systems is shown for one of them only. With the setting it compares inside the Engagement only. Tested by hand
+  on 3.6.201 and 2.40.3 with the same report imported into `gitlab` and `azure` (3 + 3 findings): detection off, no
+  duplicates; on, 3 duplicates; on with the setting, none. The import API stores it when it creates the Engagement; on an
+  existing one set it on Edit Engagement or with `PATCH /api/v2/engagements/<id>/` and
+  `{"deduplication_on_engagement": true}`.
 - **Renaming a Product or an Engagement does not move `last_status_update`**, so the incremental sync does not pick
   it up; the next full sync (daily) rewrites every row.
 - The finding API does not return the Engagement's `source_code_management_uri`, so that field cannot be used; set
@@ -804,7 +806,7 @@ groups:
   must also delete its API token and make its password unusable; the add-on only stops **new** tokens.
 - The add-on is ours: test it again at every DefectDojo upgrade (§8 "Bumping the DefectDojo version").
 
-**Test Keycloak** (test only). With the test DefectDojo seeded:
+**Test Keycloak** (test only; screenshots in README.md "DefectDojo demo"). With the test DefectDojo seeded:
 
 ```bash
 make keycloak-up      # Keycloak on http://localhost:8180 (KEYCLOAK_PORT); recreates DefectDojo with sign-in on
@@ -1177,7 +1179,7 @@ are unchanged.
 | Airflow warns that connection type `http` is unknown / stored as `generic` | the slim image has no HTTP provider; harmless for the DAG (§5 "The Airflow sandbox") |
 | Source column or filter is empty for a repo, or a repo is called `gitlb`, `main`, ... | (1) the Engagement is not named after a source system (§5 "DefectDojo sync": `gitlab`, `azure`, `azure-devops`; a typo such as `gitlb`), so it is read the earlier way: the Engagement name becomes the repo, and the source is empty unless the name has a `gitlab:` / `azure:` prefix or the finding a `scm:<name>` tag. Rename the Engagement; (2) it was renamed (or tagged) after the finding was synced: a rename does not move `last_status_update`, so wait for the daily full sync or run `make sync-full`; (3) the Airflow DAG folder still has the older `airflow/dags/`: it shows the repo as `gitlab` with an empty source; (4) `make migrate` was not run: the column is missing (§5 "Upgrade to the release with the `source` column") |
 | Repo shows the suite in front (`gateway:billing-api`) or the whole Product name | the Product's Engagement is not named after a source system (see the row above), or the Product name has no colon or nothing after it. `repo` is the Product name after the first colon only when the Engagement is `gitlab` / `azure` / `azure-devops` |
-| A finding that exists in GitLab and in Azure DevOps shows for one source only | DefectDojo marked the other one as a duplicate (it compares across the whole Product), and the sync removes duplicates. Set `deduplication_on_engagement` on both Engagements (§5 "DefectDojo sync"); findings already marked stay duplicates until you reset them in DefectDojo |
+| A finding that exists in GitLab and in Azure DevOps shows for one source only | duplicate detection is on (System Settings → *Deduplicate findings*), so DefectDojo marked the other one as a duplicate (it compares across the whole Product), and the sync removes duplicates. Set `deduplication_on_engagement` on both Engagements (§5 "DefectDojo sync"); findings already marked stay duplicates until you reset them in DefectDojo |
 | Source shows two names, e.g. `azure-devops,gitlab` | earlier layout: the Engagement has no name prefix and the finding carries two different `scm:` tags; rename the Engagement (or remove the wrong tag), then a full sync |
 | GitLab and Azure DevOps findings of a same-named repo are mixed in one repo | both imports used the same `engagement_name` (and Product): use `gitlab` and `azure` (§5 "DefectDojo sync"). Findings already imported into the shared Engagement stay there; re-import each source into its own Engagement and close or delete the mixed one |
 | `make defectdojo-seed` stops with `this DefectDojo holds demo data of an earlier seed layout` | the test DefectDojo was seeded before the `<suite>:<repo>` layout. Keep it and do not reseed, or start an empty one (§5 "Upgrade to the release with the `<suite>:<repo>` layout") |

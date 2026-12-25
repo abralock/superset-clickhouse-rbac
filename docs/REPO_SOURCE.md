@@ -41,37 +41,31 @@ flowchart TD
     T -- "no" --> N["source = empty"]
 ```
 
-Set `deduplication_on_engagement=true` at import: otherwise DefectDojo marks a finding that exists in both systems
-as a duplicate, and the dashboard shows it for one of them only. Renaming a Product or an Engagement does not
+Set `deduplication_on_engagement=true` at import: if duplicate detection is on in DefectDojo (it is off by default), a
+finding that exists in both systems is otherwise marked as a duplicate, and the dashboard shows it for one of them only. Renaming a Product or an Engagement does not
 change the findings' `last_status_update`, so only the full sync (daily, or `make sync-full`) picks up a rename.
 
 ## What it looks like
 
-**The screenshots show the earlier layout**, which the sync still reads: the Engagements are named
-`gitlab:payments-api` and `azure:payments-api` in a Product `payments-api`. With the layout above the Product is
-`gateway:payments-api`, the Engagements are `gitlab` and `azure`, and the dashboard's repo column reads `payments-api`
-for both.
+Screenshots of the test setup with DefectDojo 3.6.201 and Superset 6.1.0. The same Trivy report was imported twice with
+the `reimport-scan` request from AGENTS.md §5 into the Product `gateway:payments-api`, once with `engagement_name=gitlab`
+and once with `engagement_name=azure`. DefectDojo 3.6 calls a Product Type *Organization* and a Product *Asset*.
 
-These screenshots come from the local demo stack (DefectDojo 2.40.3, the corporate version, and Superset 6.1.0; DefectDojo 3.6 looks slightly different). Two Trivy reports were
-imported with the `reimport-scan` request from AGENTS.md §5, once with `engagement_name=gitlab:payments-api` and
-once with `engagement_name=azure:payments-api`, into the same Product `payments-api`.
+**1. DefectDojo, the Product's Engagements.** One Product, two Engagements, three findings in each.
 
-**1. DefectDojo, Product → Engagements.** One Product, two Engagements: the GitLab repo (3 findings) and the
-Azure DevOps repo (2 findings).
+![DefectDojo product gateway:payments-api with the engagements gitlab and azure](images/defectdojo-36/05-engagements-gitlab-azure.png)
 
-![DefectDojo product with the engagements gitlab:payments-api and azure:payments-api](images/repo-source/01-dd-two-engagements.png)
+**2. DefectDojo, the GitLab Engagement.** The **Repo** row is the `source_code_management_uri` sent at the first import
+(for people reading DefectDojo; the sync does not use it).
 
-**2. DefectDojo, the GitLab Engagement.** The name carries the prefix; the **Repo** row is the
-`source_code_management_uri` sent at the first import (for people reading DefectDojo; the sync does not use it).
+![DefectDojo engagement gitlab](images/defectdojo-36/06-engagement-gitlab.png)
 
-![DefectDojo engagement gitlab:payments-api](images/repo-source/02-dd-engagement-gitlab.png)
+**3. Superset dashboard** (as `payments_manager`, Product filter `gateway:payments-api`). "Top repositories (open)" and
+"Findings to review" show the repo `payments-api` once per source; the **Source** filter narrows it to one system.
 
-**3. DefectDojo, the Azure DevOps Engagement.**
+![Top repositories with one row per source](images/defectdojo-36/07-superset-two-sources.png)
 
-![DefectDojo engagement azure:payments-api](images/repo-source/03-dd-engagement-azure.png)
+![Findings to review with the source column](images/defectdojo-36/08-superset-findings-to-review.png)
 
-**4. Superset dashboard** (as `payments_user`, Product filter `payments-api`). "Top repositories (open)" and
-"Findings to review" show the two repos side by side with `source` = `gitlab` and `azure-devops`; the
-dashboard's **Source** filter (in the filter panel, not shown) narrows it to one system.
-
-![Superset dashboard showing the source column for both repos](images/repo-source/04-superset-source-column.png)
+Screenshots of the earlier layout (`gitlab:<repo>` Engagements, DefectDojo 2.40.3) are in
+[images/repo-source](images/repo-source).
