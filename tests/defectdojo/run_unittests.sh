@@ -30,7 +30,12 @@
 # for every image alike. Running as uid 1001 is the smoke test's job.
 # Upstream's PYTHONWARNINGS=error is NOT set: a deprecation warning of an
 # upgraded library is not a functional failure.
-# The suite runs with --parallel (as upstream's main phase does).
+# Three phases, as upstream's docker/entrypoint-unit-tests.sh (3.6.201): (1) --parallel
+# without the tags non-parallel, transactional, performance; (2) --tag non-parallel;
+# (3) --tag transactional (both without performance). All three always run, even
+# after failures; the ids of all three are merged. A phase that crashes prints no
+# `Ran N tests` line, which fails the script. A narrow TEST_LABEL may match 0 tests
+# in a tag phase (`Ran 0 tests`): that is fine.
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
@@ -95,7 +100,10 @@ docker run --name "$app" --network "$net" \
     -e DD_PRODUCT_GRADE_DEBOUNCE_SECONDS=0 \
     -e DD_SETTINGS_CACHE_L1_TTL=30 \
     "$overlay" -c "/wait-for-it.sh $db:5432 -t 120 --strict \
-        && cd /app && python manage.py test $labels -v 2 --no-input --parallel" \
+        && cd /app \
+        && { python manage.py test $labels -v 2 --no-input --parallel --exclude-tag=non-parallel --exclude-tag=transactional --exclude-tag=performance; \
+             python manage.py test $labels -v 2 --no-input --tag=non-parallel --exclude-tag=performance; \
+             python manage.py test $labels -v 2 --no-input --tag=transactional --exclude-tag=performance; }" \
     >"$log" 2>&1
 rc=$?
 set -e
@@ -111,16 +119,17 @@ end=$(date +%s)
 LC_ALL=C sed -n -E 's/^(FAIL|ERROR): [^ ]+ \(([^)]+)\)(.*)$/\2\3/p' "$log" \
     | LC_ALL=C sed -E 's/[[:space:]]+$//' | LC_ALL=C sort -u >"$outfile"
 
-summary=$(grep -a -E '^Ran [0-9]+ tests? in ' "$log" | tail -n 1 || true)
-result=$(grep -a -E '^(OK|FAILED)( \(.*\))?$' "$log" | tail -n 1 || true)
+summary_lines=$(grep -a -E '^Ran [0-9]+ tests? in ' "$log" || true)
+phases=$(printf '%s' "$summary_lines" | grep -c . || true)
+ran=$(printf '%s\n' "$summary_lines" | sed -n -E 's/^Ran ([0-9]+) .*/\1/p' | awk '{s+=$1} END {print s+0}')
+result=$(grep -a -E '^(OK|FAILED)( \(.*\))?$' "$log" | paste -sd' ' - || true)
 echo "== container exit code $rc"
-echo "== ${summary:-no 'Ran N tests' summary} ${result}"
+echo "== phases with a 'Ran N tests' line: $phases of 3; total tests run: ${ran:-0}; ${result}"
 echo "== failing/erroring test ids: $(wc -l <"$outfile" | tr -d ' ') -> $outfile (log: $log)"
 echo "== wall time: $((end - start)) s"
 
-ran=$(printf '%s\n' "$summary" | sed -n -E 's/^Ran ([0-9]+) .*/\1/p')
-if [ -z "$ran" ] || [ "$ran" -eq 0 ]; then
-    echo "ERROR: the test suite did not run; last lines of $log:" >&2
+if [ "$phases" -ne 3 ] || [ -z "$ran" ] || [ "$ran" -eq 0 ]; then
+    echo "ERROR: the test suite did not run completely (a phase crashed or no test ran); last lines of $log:" >&2
     tail -n 40 "$log" >&2
     exit 1
 fi
