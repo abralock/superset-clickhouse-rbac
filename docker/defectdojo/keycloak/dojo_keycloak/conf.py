@@ -3,17 +3,24 @@
 Must not import Django models: it runs while settings are being loaded.
 """
 import os
+import re
 
 from django.core.exceptions import ImproperlyConfigured
 
 from . import group_map
 
 APP = "dojo_keycloak"
+BACKEND = "dojo_keycloak.backend.KeycloakBackend"
+TEMPLATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
 REQUIRED = ["DD_KEYCLOAK_ISSUER", "DD_KEYCLOAK_CLIENT_ID", "DD_KEYCLOAK_CLIENT_SECRET", "DD_KEYCLOAK_GROUP_MAP"]
 
 
 def _oidc(base: str, name: str) -> str:
     return f"{base}/protocol/openid-connect/{name}"
+
+
+def _with(values, value) -> tuple:
+    return tuple(values) if value in values else (*values, value)
 
 
 def activate(ns: dict, environ=None) -> None:
@@ -49,5 +56,15 @@ def activate(ns: dict, environ=None) -> None:
     ns["KEYCLOAK_ISSUER"] = issuer
     ns["KEYCLOAK_GROUP_MAP"] = path  # the file path; it is read again at sign-in
     ns["KEYCLOAK_BUTTON_TEXT"] = env.get("DD_KEYCLOAK_BUTTON_TEXT", "").strip() or "Login with Keycloak"
-    # Tasks 3 and 4 add AUTHENTICATION_BACKENDS, MIDDLEWARE, LOGIN_EXEMPT_URLS
-    # and the template directory here, once their targets exist.
+
+    # Local accounts keep working: the password backend stays first.
+    ns["AUTHENTICATION_BACKENDS"] = _with(ns["AUTHENTICATION_BACKENDS"], BACKEND)
+    # The only two pages of the add-on that open without a login. dojo/middleware.py
+    # matches these against the path without its leading slash. The URLs themselves
+    # are added in apps.py, since views cannot be imported here.
+    prefix = re.escape(ns["URL_PREFIX"])
+    ns["LOGIN_EXEMPT_URLS"] = _with(ns["LOGIN_EXEMPT_URLS"], rf"^{prefix}oidc/(authenticate|callback)/\Z")
+    # In place: DefectDojo's template loader holds this same list. Only while the
+    # add-on is enabled does our login.html come before DefectDojo's.
+    if TEMPLATES not in ns["_DOJO_TEMPLATE_DIRS"]:
+        ns["_DOJO_TEMPLATE_DIRS"].insert(0, TEMPLATES)

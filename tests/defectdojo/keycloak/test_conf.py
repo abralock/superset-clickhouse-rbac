@@ -1,4 +1,5 @@
 import os
+import re
 
 from django.core.exceptions import ImproperlyConfigured
 from django.test import SimpleTestCase
@@ -22,6 +23,8 @@ def make_ns():
         "MIDDLEWARE": ["m"],
         "AUTHENTICATION_BACKENDS": ("x",),
         "LOGIN_EXEMPT_URLS": ("^u",),
+        "URL_PREFIX": "",
+        "_DOJO_TEMPLATE_DIRS": ["dojo/templates"],
     }
 
 
@@ -34,6 +37,7 @@ class ConfTest(SimpleTestCase):
             self.assertEqual(ns["MIDDLEWARE"], ["m"])
             self.assertEqual(ns["AUTHENTICATION_BACKENDS"], ("x",))
             self.assertEqual(ns["LOGIN_EXEMPT_URLS"], ("^u",))
+            self.assertEqual(ns["_DOJO_TEMPLATE_DIRS"], ["dojo/templates"])
             self.assertFalse([k for k in ns if k.startswith(("OIDC_", "KEYCLOAK_"))])
 
     def test_app_added_once(self):
@@ -76,3 +80,20 @@ class ConfTest(SimpleTestCase):
         activate(ns, {**env, "DD_KEYCLOAK_CA_BUNDLE": "/ca.pem"})
         self.assertEqual(ns["OIDC_OP_TOKEN_ENDPOINT"], "https://kc.example/realms/corp/protocol/openid-connect/token")
         self.assertEqual(ns["OIDC_VERIFY_SSL"], "/ca.pem")
+
+    def test_enabled_hooks(self):
+        ns = {**make_ns(), "URL_PREFIX": "a.b/"}
+        shared = ns["_DOJO_TEMPLATE_DIRS"]
+        activate(ns, ENV)
+        activate(ns, ENV)
+        self.assertEqual(ns["AUTHENTICATION_BACKENDS"], ("x", "dojo_keycloak.backend.KeycloakBackend"))
+        self.assertIs(ns["_DOJO_TEMPLATE_DIRS"], shared)  # DefectDojo's template loader holds this very list
+        self.assertEqual(len(shared), 2)
+        self.assertTrue(os.path.isfile(os.path.join(shared[0], "dojo", "login.html")), shared[0])
+        exempt = [re.compile(expr) for expr in ns["LOGIN_EXEMPT_URLS"]]
+        self.assertEqual(len(exempt), 2)
+        for path, public in [("a.b/oidc/authenticate/", True), ("a.b/oidc/callback/", True), ("oidc/callback/", False),
+                             ("aXb/oidc/callback/", False), ("a.b/oidc/callback/x", False), ("a.b/oidc/callback/\n", False),
+                             ("a.b/oidc/callback", False), ("a.b/oidc/logout/", False)]:
+            with self.subTest(path=path):
+                self.assertEqual(any(e.match(path) for e in exempt), public)
