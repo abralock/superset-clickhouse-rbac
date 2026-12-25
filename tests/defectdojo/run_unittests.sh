@@ -24,7 +24,7 @@
 # The image is first extended by Dockerfile.unittests (the release image has no
 # unittests/, tests/, docs/, scripts/, components/*.json|lock or requirements-dev.txt;
 # they come from the source tag, checksum-verified, never dojo/). Environment as in upstream's unit-test CI
-# (docker-compose.override.unit_tests_cicd.yml of 3.6.201): DD_DEBUG=True,
+# (docker-compose.override.unit_tests_cicd.yml of 3.6.201): DD_DEBUG=False,
 # DD_LOG_LEVEL=ERROR, an in-process (memory) Celery broker, no cache backend,
 # DD_V3_FEATURE_LOCATIONS=False, DD_ALLOWED_HOSTS=* (upstream's docker-compose.yml
 # default, which the CI override inherits), no product-grade debounce, and a go-httpbin
@@ -95,7 +95,7 @@ docker run --name "$app" --network "$net" \
     -e DD_DATABASE_URL="postgresql://defectdojo:defectdojo@$db:5432/defectdojo" \
     -e DD_SECRET_KEY=unit-tests-only-not-a-secret \
     -e DD_CREDENTIAL_AES_256_KEY=unit-tests-only-aes-key-00000000 \
-    -e DD_DEBUG=True \
+    -e DD_DEBUG=False \
     -e DD_ALLOWED_HOSTS='*' \
     -e DD_LOG_LEVEL=ERROR \
     -e DD_CELERY_BROKER_URL= \
