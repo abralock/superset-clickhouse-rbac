@@ -6,8 +6,10 @@ container itself, so `Browser` keeps the localhost addresses and connects to the
 behind them, like `curl --connect-to`. That needs no host networking, which Docker Desktop
 may not offer. Any other address, in a link or a redirect too, is refused.
 
-It changes DefectDojo (each sign-in creates or updates a kc_* account) and Keycloak (one user
-changes groups and is moved back).
+It changes DefectDojo (each sign-in creates or updates a kc_* account; opening the API key page
+as the local administrator creates that account's API token if it has none) and Keycloak (one
+user changes groups and is moved back). The Keycloak administrator's password is sent only after
+the server behind `keycloak` has proved to be the test Keycloak.
 """
 from __future__ import annotations
 
@@ -118,9 +120,24 @@ def local_admin():
     return browser
 
 
+def assert_test_keycloak():
+    """The server at keycloak:8080 is the test Keycloak: its realm names the localhost issuer.
+
+    Asked under its own address. A Keycloak without a fixed hostname answers with the address
+    it was asked under, so through `Browser` any Keycloak could seem to be the right one.
+    """
+    session = requests.Session()
+    session.trust_env = False  # no proxy
+    answer = session.get(SERVICES[KEYCLOAK] + "/realms/defectdojo/.well-known/openid-configuration",
+                         timeout=TIMEOUT, allow_redirects=False)
+    assert answer.status_code == 200, "no realm defectdojo at %s: HTTP %d" % (SERVICES[KEYCLOAK], answer.status_code)
+    assert answer.json()["issuer"] == KEYCLOAK + "/realms/defectdojo"
+
+
 class KeycloakAdmin(Browser):
     def __init__(self):
         super().__init__()
+        assert_test_keycloak()
         answer = self.post(KEYCLOAK + "/realms/master/protocol/openid-connect/token", data={
             "grant_type": "password", "client_id": "admin-cli", "username": "admin", "password": ADMIN_PASSWORD})
         answer.raise_for_status()
@@ -192,14 +209,28 @@ def test_wrong_password_does_not_sign_in(monkeypatch):
     assert browser.get(DOJO + "/api/v2/user_profile/").status_code in (401, 403)
 
 
+def test_admin_password_is_sent_to_the_test_keycloak_only(monkeypatch):
+    # A server that calls itself something else than the address expected here.
+    monkeypatch.setitem(SERVICES, "http://localhost:9", SERVICES[KEYCLOAK])
+    monkeypatch.setitem(globals(), "KEYCLOAK", "http://localhost:9")
+    sent = []
+    monkeypatch.setattr(KeycloakAdmin, "post", lambda self, url, **kwargs: sent.append(url))
+    with pytest.raises(AssertionError, match="/realms/defectdojo"):
+        KeycloakAdmin()
+    assert sent == []
+
+
+def key_page(browser):
+    """(status, whether it shows a key). Never the page: pytest would print the key with a failed assertion."""
+    page = browser.get(DOJO + "/api/key-v2")
+    return page.status_code, bool(API_KEY.search(page.text))
+
+
 def test_no_api_key_for_a_keycloak_account(local_admin):
     # DefectDojo answers a refused permission on this page with 400 and its own error page.
-    page = signed_in("kc_payments").get(DOJO + "/api/key-v2")
-    assert page.status_code == 400
-    assert not API_KEY.search(page.text)
+    assert key_page(signed_in("kc_payments")) == (400, False)
     # The same page does show a key to a local account, so the check above can fail.
-    page = local_admin.get(DOJO + "/api/key-v2")
-    assert page.status_code == 200 and API_KEY.search(page.text)
+    assert key_page(local_admin) == (200, True)
 
 
 def test_keycloak_requires_pkce():

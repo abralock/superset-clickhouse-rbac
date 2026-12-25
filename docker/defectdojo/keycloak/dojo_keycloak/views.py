@@ -1,5 +1,6 @@
 import logging
 import re
+import threading
 import time
 
 import jwt
@@ -18,7 +19,46 @@ logger = logging.getLogger(__name__)
 
 EXPIRED = "Sign-in expired, please try again"
 UNAVAILABLE = "Keycloak is not available, try again or use a local login"
-CHECK_TIMEOUT = 4  # seconds, for connecting and again for reading
+CHECK_TIMEOUT = 4  # seconds, for connecting and again for the start of the answer
+OUTAGE_SECONDS = 5  # how long "Keycloak does not answer" is remembered
+
+# Kept in each server process: DefectDojo may run without a shared cache.
+_outage = None  # (time.monotonic() until which it holds, the reason), or None
+_checking = threading.Lock()
+
+
+def _ask_keycloak():
+    """Why Keycloak cannot be used now, or None."""
+    try:
+        # stream: the status is enough, a body that never ends must not hold us up.
+        with requests.get(settings.OIDC_OP_JWKS_ENDPOINT, verify=settings.OIDC_VERIFY_SSL, timeout=CHECK_TIMEOUT,
+                          proxies=getattr(settings, "OIDC_PROXY", None), stream=True) as response:
+            status = response.status_code
+    except OSError as exc:  # see KeycloakCallbackView
+        return f"Keycloak does not answer ({type(exc).__name__})"
+    return f"Keycloak does not answer (HTTP status {status})" if status >= 500 else None
+
+
+def keycloak_outage():
+    """Why Keycloak cannot be used, or None. Only an outage is remembered, never an answer.
+
+    Anyone can click the button without an account. While Keycloak hangs, one check
+    at a time may wait for it in each process; the others must not occupy the
+    threads that the local login needs.
+    """
+    global _outage
+    known = _outage
+    if known and time.monotonic() < known[0]:
+        return known[1]
+    if not _checking.acquire(blocking=False):
+        # Another request is asking. Until it knows more, the last answer counts.
+        return known[1] if known else None
+    try:
+        reason = _ask_keycloak()
+        _outage = (time.monotonic() + OUTAGE_SECONDS, reason) if reason else None
+        return reason
+    finally:
+        _checking.release()
 
 
 class RefusingView:
@@ -37,14 +77,8 @@ class KeycloakRequestView(RefusingView, OIDCAuthenticationRequestView):
     """
 
     def get(self, request):
-        try:
-            status = requests.get(settings.OIDC_OP_JWKS_ENDPOINT, verify=settings.OIDC_VERIFY_SSL,
-                                  timeout=CHECK_TIMEOUT).status_code
-        except OSError as exc:  # see KeycloakCallbackView
-            return self.refuse(UNAVAILABLE, f"Keycloak does not answer ({type(exc).__name__})")
-        if status >= 500:
-            return self.refuse(UNAVAILABLE, f"Keycloak does not answer (HTTP status {status})")
-        return super().get(request)
+        outage = keycloak_outage()
+        return self.refuse(UNAVAILABLE, outage) if outage else super().get(request)
 
 
 class KeycloakCallbackView(RefusingView, OIDCAuthenticationCallbackView):

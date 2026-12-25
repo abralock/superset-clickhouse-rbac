@@ -11,6 +11,10 @@ pk_set, so a clear removes every grant of the instance.
 refuse_api_token keeps API tokens away from Keycloak accounts: a token never
 expires by default and would outlive every change of groups. DefectDojo creates
 tokens in several places, all of which save the model.
+It stops new and changed tokens only. That is enough as long as an identity is
+only ever made together with a new account (backend.py), which has no token and
+no password. Whoever links an existing account to Keycloak must delete its token
+and make its password unusable, or both go on working beside Keycloak.
 """
 from django.core.exceptions import PermissionDenied
 from django.db.models.signals import m2m_changed, pre_save

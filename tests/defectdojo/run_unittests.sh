@@ -5,16 +5,17 @@
 #
 # Builds the overlay image, starts a throwaway Docker network + Postgres (this repo's
 # repo-scan-postgres image, or $PG_IMAGE), runs IMAGE like upstream's unit-tests.sh
-# but without `makemigrations`, with the same environment for every image, and writes to OUTFILE the sorted,
-# unique ids of the failing/erroring tests, one per line, normalised from
-# Django's `test_name (module.Class.test_name)` to `module.Class.test_name`
+# but without `makemigrations`, in the same three phases (below; all three must finish),
+# with the same environment for every image, and writes to OUTFILE the sorted,
+# unique ids of the failing/erroring tests, one per line, normalised from Django's
+# `test_name (module.Class.test_name)` to `module.Class.test_name`
 # (a failing subTest keeps its description: `module.Class.test_name (param='v')`,
 # so a new failing subtest of a test that already fails is still new).
 # The full suite output goes to OUTFILE.log. Prints the suite's summary line
 # (`Ran N tests in ...`) and the wall time.
 #
 # Exit 0 even if tests fail; exit != 0 only if the suite could not run (no
-# database, migrate failed, no `Ran N tests` summary, 0 tests ran).
+# database, migrate failed, a phase without a `Ran N tests` line, 0 tests ran in total).
 # TEST_LABEL (default `unittests`) narrows the run, e.g. for debugging the
 # runner: `unittests.test_utils`.
 #
@@ -35,7 +36,9 @@
 # (3) --tag transactional (both without performance). All three always run, even
 # after failures; the ids of all three are merged. A phase that crashes prints no
 # `Ran N tests` line, which fails the script. A narrow TEST_LABEL may match 0 tests
-# in a tag phase (`Ran 0 tests`): that is fine.
+# in a tag phase (`Ran 0 tests`): that is fine. Each phase makes and drops its own test
+# database (no --keepdb), on purpose: what one phase leaves behind cannot make a test of
+# the next one fail or pass.
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then

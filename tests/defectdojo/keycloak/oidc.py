@@ -4,6 +4,7 @@
 `patch_check()` the request our sign-in view makes itself, so no test opens a network
 connection.
 """
+import io
 import time
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -27,6 +28,7 @@ def answer(status, body):
     response = requests.Response()
     response.status_code = status
     response.url = ISSUER + "/protocol/openid-connect/token"
+    response.raw = io.BytesIO()  # so that close() works, and shows
     response._content = body.encode() if isinstance(body, str) else requests.compat.json.dumps(body).encode()
     return response
 

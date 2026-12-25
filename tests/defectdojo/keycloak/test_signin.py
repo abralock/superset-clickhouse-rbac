@@ -36,7 +36,8 @@ SECRETS = (CODE, "test-secret", "opaque-access-token", "eyJ")
 class SignInTestCase(TestCase):
     def setUp(self):
         self.kc = FakeKeycloak()
-        for patcher in (self.kc.patch(), self.kc.patch_check()):
+        # The remembered outage belongs to the process: start and leave without one.
+        for patcher in (self.kc.patch(), self.kc.patch_check(), mock.patch.object(views, "_outage", None)):
             patcher.start()
             self.addCleanup(patcher.stop)
         for name in ["gateway", "billing", "fraud", "storefront", "loyalty"]:
@@ -459,6 +460,7 @@ class RequestTest(SignInTestCase):
             "503": answer(503, CODE), "CA bundle gone": OSError(f"invalid path: {CODE}"),
         }.items():
             with self.subTest(name=name):
+                views._outage = None
                 self.kc.check_answer = check_answer
                 with self.assertLogs("dojo_keycloak.views", "WARNING") as logs:
                     response = self.client.get("/oidc/authenticate/", {"next": "/finding"})
@@ -472,8 +474,57 @@ class RequestTest(SignInTestCase):
     def test_check_before_the_redirect(self):
         # Asked where the server reaches Keycloak, and answered well within 10 seconds
         # (`requests` counts the timeout for connecting and for reading separately).
+        # Only the status is needed: the body is not waited for, and the connection is closed.
+        self.kc.check_answer = answer(200, "")
         self.kc.begin(self.client)
-        self.assertEqual(self.kc.checks, [{"url": "http://internal/certs", "verify": "/ca.pem", "timeout": 4}])
+        self.assertEqual(self.kc.checks, [{"url": "http://internal/certs", "verify": "/ca.pem", "timeout": 4,
+                                           "proxies": None, "stream": True}])
+        self.assertTrue(self.kc.check_answer.raw.closed)
+
+    @override_settings(OIDC_PROXY={"https": "http://proxy:3128"})
+    def test_check_uses_the_proxy_of_the_other_requests(self):
+        self.kc.sign_in(self.client)
+        self.assertEqual(self.kc.checks[0]["proxies"], {"https": "http://proxy:3128"})
+        self.assertEqual(self.kc.token_requests[0]["proxies"], {"https": "http://proxy:3128"})
+
+    def assertUnavailable(self):
+        with self.assertLogs("dojo_keycloak.views", "WARNING"):
+            self.assertRefused(Client().get("/oidc/authenticate/"), UNAVAILABLE)
+
+    def test_outage_is_remembered_for_a_few_seconds(self):
+        # Otherwise every click while Keycloak hangs keeps a server thread waiting,
+        # and with all of them waiting nobody can sign in locally either.
+        real = time.monotonic
+        self.kc.check_answer = requests.Timeout("slow")
+        for _ in range(3):
+            self.assertUnavailable()
+        self.assertEqual(len(self.kc.checks), 1)
+        with mock.patch("time.monotonic", lambda: real() + views.OUTAGE_SECONDS):
+            self.assertUnavailable()
+            self.assertEqual(len(self.kc.checks), 2)
+        with mock.patch("time.monotonic", lambda: real() + 2 * views.OUTAGE_SECONDS + 1):
+            self.kc.check_answer = None
+            for checks in (3, 4):  # an answer is never remembered
+                self.kc.begin(Client())
+                self.assertEqual(len(self.kc.checks), checks)
+            self.kc.check_answer = answer(503, "down")
+            self.assertUnavailable()
+
+    def test_one_check_at_a_time(self):
+        # A click that arrives while another one is waiting for Keycloak does not wait too.
+        for known, expected in {None: None, (0, "an earlier outage"): "an earlier outage"}.items():
+            with self.subTest(known=known):
+                views._outage, meanwhile = known, []
+
+                def check(url, **kwargs):
+                    if not meanwhile:
+                        meanwhile.append("asked")
+                        meanwhile.append(views.keycloak_outage())
+                    raise requests.Timeout("slow")
+
+                with mock.patch("requests.get", side_effect=check) as get:
+                    self.assertIn("Timeout", views.keycloak_outage())
+                self.assertEqual((get.call_count, meanwhile), (1, ["asked", expected]))
 
     def test_client_error_of_the_check_is_left_to_keycloak(self):
         self.kc.check_answer = answer(404, "Realm does not exist")
@@ -576,7 +627,8 @@ from django.urls import NoReverseMatch, reverse
 from dojo_keycloak.models import KeycloakIdentity
 from rest_framework.authtoken.models import Token
 client = Client(SERVER_NAME="localhost")
-requests.get = lambda url, **kwargs: mock.Mock(status_code=200)  # Keycloak answers
+requests.get = mock.MagicMock()  # Keycloak answers
+requests.get.return_value.__enter__.return_value.status_code = 200
 def where(path):
     response = client.get(path)
     return [response.status_code, response.headers.get("Location", "")]

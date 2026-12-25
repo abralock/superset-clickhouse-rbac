@@ -190,6 +190,12 @@ def test_sees_everything_v3_plain_user_false(fake_dd):
     assert client(fake_dd).sees_everything() is False
 
 
+@pytest.mark.parametrize("value", ["yes", "true", 1, [True], None])
+def test_sees_everything_v3_staff_must_be_true_itself(fake_dd, value):
+    fake_dd.profile_override = {"user": {"is_staff": value}, "user_contact_info": None}
+    assert client(fake_dd).sees_everything() is False
+
+
 def test_sees_everything_2_40_staff_without_global_role_false(fake_dd):
     """On 2.40 is_staff does not widen what the API returns: it must not count."""
     fake_dd.global_role = None

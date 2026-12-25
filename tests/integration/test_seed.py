@@ -48,7 +48,12 @@ def all_results(s: requests.Session, path: str, **params) -> list:
 
 
 def v3(s: requests.Session) -> bool:
-    return s.get(API + "/api/v2/roles/", timeout=60).status_code == 404
+    """3.x has no roles: 404. Any other error says nothing about the version."""
+    r = s.get(API + "/api/v2/roles/", timeout=60)
+    if r.status_code == 404:
+        return True
+    r.raise_for_status()
+    return False
 
 
 def counts(s: requests.Session) -> dict:

@@ -25,3 +25,5 @@ COPY --from=source /tmp/dd-source/requirements-dev.txt /app/requirements-dev.txt
 # and ensurepip is harmless there.
 RUN python -m ensurepip \
     && python -m pip install --no-cache-dir --disable-pip-version-check -r /app/requirements-dev.txt
+# As the images it extends. run_unittests.sh passes --user 0:0, since the suite writes into /app.
+USER 1001
