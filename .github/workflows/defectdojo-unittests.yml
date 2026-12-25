@@ -3,8 +3,8 @@ name: defectdojo-unittests
 # DefectDojo's own unit tests (/app/unittests, ~ the upstream CI suite) on the
 # hardened DefectDojo image, compared with the failures of the upstream image
 # recorded in tests/fixtures/defectdojo-unittest-baseline-3.6.201.txt. A test
-# that fails on the hardened image but not upstream fails the job: an upgraded
-# library broke DefectDojo. Tests that now pass are only reported.
+# that fails on the hardened image but not upstream fails the job: one of
+# our changes to the image broke DefectDojo. Tests that now pass are only reported.
 #
 # Record (or refresh) the baseline: run this workflow by hand with
 # record_baseline = true, download the artifact and commit

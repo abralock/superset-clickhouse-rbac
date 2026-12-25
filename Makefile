@@ -143,7 +143,7 @@ defectdojo-up: .env   ## Test only: start DefectDojo 3.6.201 and wait for its AP
 	echo "DefectDojo not ready within 900 s; dd-initializer logs:"; \
 	$(DDCOMPOSE) logs --no-color --tail 200 dd-initializer; exit 1
 
-defectdojo-check-worker:  ## Test only: fail unless the DefectDojo Celery worker answers a ping (runs on the upgraded libraries)
+defectdojo-check-worker:  ## Test only: fail unless the DefectDojo Celery worker answers a ping
 	$(DDCOMPOSE) exec -T dd-celeryworker celery --app=dojo inspect ping --timeout 20
 
 defectdojo-seed:      ## Test only: idempotent mock data + users in DefectDojo

@@ -29,8 +29,8 @@
 # Upstream CI bind-mounts the source checkout as a writable /app, and the suite
 # writes into it; in the image /app is owned by root, so the suite runs as root,
 # for every image alike. Running as uid 1001 is the smoke test's job.
-# Upstream's PYTHONWARNINGS=error is NOT set: a deprecation warning of an
-# upgraded library is not a functional failure.
+# Upstream's PYTHONWARNINGS=error is NOT set: a deprecation warning is
+# not a functional failure.
 # Three phases, as upstream's docker/entrypoint-unit-tests.sh (3.6.201): (1) --parallel
 # without the tags non-parallel, transactional, performance; (2) --tag non-parallel;
 # (3) --tag transactional (both without performance). All three always run, even

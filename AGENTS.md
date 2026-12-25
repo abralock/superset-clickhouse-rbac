@@ -323,7 +323,8 @@ A **test machine** gets a new, empty DefectDojo 3.6.201:
   stay on the disk. Delete them when you no longer need them:
   `docker volume rm repo-scan-dashboard_dd_postgres repo-scan-dashboard_dd_media`.
 - Delete `DD_DJANGO_IMAGE` / `DD_NGINX_IMAGE` from `.env` (see above): with a 2.40.3 image there, 2.40 would write into the
-  3.6 volumes. If that happened, remove the volumes `repo-scan-dashboard_dd36_postgres` and `repo-scan-dashboard_dd36_media`.
+  3.6 volumes. If that happened: `make defectdojo-down`, then
+  `docker volume rm repo-scan-dashboard_dd36_postgres repo-scan-dashboard_dd36_media`.
 - Then `make defectdojo-up defectdojo-seed sync-full`: a **full** sync, because the new DefectDojo numbers its findings
   from 1 again.
 
@@ -576,7 +577,7 @@ make airflow-demo   # optional: the real DAGs in the hardened Airflow 3.4.1 (UI 
 make keycloak-up    # optional: sign in to DefectDojo with Keycloak (UI port KEYCLOAK_PORT, default 8180)
 ```
 
-`make defectdojo-check-worker` pings the Celery worker (`celery --app=dojo inspect ping`) and fails if none answers: the import API creates findings in the request, so only this proves the worker runs on the upgraded libraries. `make defectdojo-up` starts the services (a second time if the first start fails: Docker can race while several
+`make defectdojo-check-worker` pings the Celery worker (`celery --app=dojo inspect ping`) and fails if none answers: the import API creates findings in the request, so only this proves that the worker runs. `make defectdojo-up` starts the services (a second time if the first start fails: Docker can race while several
 containers populate the new shared media volume, `failed to mkdir ... file exists`), then waits for the `dd-initializer` container to exit 0, then for the API (up to 900 s; the
 first start takes several minutes). The DefectDojo images are **amd64-only**: slow under emulation on Apple
 Silicon. `make airflow-demo` waits up to 300 s (`AIRFLOW_WAIT`) for the health body (see "The Airflow sandbox" below). `defectdojo-seed` creates 13 Product Types
@@ -723,6 +724,10 @@ groups:
 - The first sign-in creates an account named after `preferred_username`, without a password, and links it to the Keycloak
   user's permanent id (`issuer` + `sub`). Later sign-ins use only this link. A renamed Keycloak user keeps the account and
   its DefectDojo username.
+- **`DD_KEYCLOAK_ISSUER` is part of that link, so it must be final before the first sign-in.** After a change (another host
+  name, port or realm name) nobody's link is found, and everyone who signed in before is refused with "An account named ...
+  already exists". Restore the old issuer. If only the server's way to Keycloak changes, change
+  `DD_KEYCLOAK_INTERNAL_URL` instead.
 - If an account with that username **already exists**, sign-in is **refused**. Accounts are never taken over by username
   or email.
 - Name and email are refreshed at each sign-in. An email that belongs to another account is left unchanged (WARNING).
@@ -739,7 +744,8 @@ groups:
   without a password. How often a password is really asked is decided by the realm's SSO session length in Keycloak
   (Realm settings → Sessions), not by the 12 hours.
 - Every member of a Product Type can also **edit** its findings; 3.x open source has no read-only access.
-- After "Keycloak is not available" the button refuses at once for 5 more seconds before Keycloak is asked again.
+- After "Keycloak is not available" the button refuses at once for 5 more seconds before Keycloak is asked again. Each
+  uwsgi process counts these seconds for itself, so answers can differ for a moment.
 - **The corporate 2.40 is a separate project.** Nothing here migrates it, and its accounts cannot simply be taken over:
   existing usernames are refused by design. That project needs a way to link them, and whoever links an existing account
   must also delete its API token and make its password unusable; the add-on only stops **new** tokens.
@@ -763,7 +769,10 @@ make keycloak-down    # removes Keycloak; DefectDojo goes on without the button
   `gunzip -c keycloak-26.4-amd64.tar.gz | docker load`. We neither harden nor scan it, and it runs in development mode:
   never use it for real accounts.
 - An edit of `keycloak/groups.yaml` applies at the next sign-in. An edit of `keycloak/realm.json`, `DD_PORT`,
-  `KEYCLOAK_PORT`, the passwords or the client secret needs `make keycloak-down keycloak-up`.
+  the passwords or the client secret needs `make keycloak-down keycloak-up`.
+- `KEYCLOAK_PORT` is part of the issuer. After a change, run `make keycloak-down keycloak-up` **and** delete the `kc_*` accounts
+  in the test DefectDojo (Users, as the local admin), or they are refused with "An account named ... already exists". Or
+  change the port back.
 - `make defectdojo-up` while Keycloak runs switches sign-in **off** again: rerun `make keycloak-up`. `make defectdojo-down`
   leaves Keycloak running: run `make keycloak-down` too.
 
@@ -1125,7 +1134,7 @@ are unchanged.
 | Login page: "Keycloak is not available, try again or use a local login" | the **DefectDojo server** cannot reach Keycloak (nothing answers within about 4 s, a 5xx, or a TLS error), even if your browser can. The log line `Keycloak sign-in refused:` names the error type. Check DNS, firewall and proxy from the uwsgi container, `DD_KEYCLOAK_INTERNAL_URL`, and `DD_KEYCLOAK_CA_BUNDLE` for `SSLError`. Local logins work meanwhile |
 | Login page: "Sign-in failed, please try again" | Keycloak answered, but the sign-in was not accepted. The log line `Keycloak sign-in refused:` says why: HTTP status 400/401 = wrong client secret or client; `another issuer` = `DD_KEYCLOAK_ISSUER` differs from the realm's `issuer`; `InvalidAudienceError` or `(azp)` = wrong client ID; `ImmatureSignatureError` or `ExpiredSignatureError` = clocks differ by more than 30 s (NTP) |
 | Login page: "Sign-in expired, please try again" | the browser came back without the session it started with: an old tab, the back button, a second click, or DefectDojo opened under another host name than the redirect URL. Start again from the login page |
-| Login page: "An account named "..." already exists in DefectDojo. Ask an administrator." | by design: a Keycloak user never takes over an existing account (§5). Rename the existing DefectDojo account, or delete it if nobody needs it; the next sign-in creates a new one. It also appears when a Keycloak user was deleted and created again: the new one has another id |
+| Login page: "An account named "..." already exists in DefectDojo. Ask an administrator." | **Many people at once, who could sign in before:** the issuer changed (`DD_KEYCLOAK_ISSUER`; test setup: `KEYCLOAK_PORT`). Restore the old issuer; do **not** rename or delete accounts (only the test `kc_*` accounts may be deleted, §5). **One person:** by design, a Keycloak user never takes over an existing account (§5). Rename the existing DefectDojo account, or delete it if nobody needs it; the next sign-in creates a new one. It also appears when a Keycloak user was deleted and created again: the new one has another id |
 | Login page: "Your DefectDojo account is deactivated. Ask an administrator." | the linked DefectDojo account is not active. Activate it on the user's edit page if the person may come back |
 | Login page: "Keycloak did not send a usable username. Ask an administrator." | the ID token has no `preferred_username`, or it holds characters or a length DefectDojo does not allow. Check the client scope `profile` in Keycloak |
 | Login page: "Sign-in with Keycloak is not configured correctly. Ask an administrator or use a local login." | the mapping file (`DD_KEYCLOAK_GROUP_MAP`) became unreadable or invalid after the start. The log line `the group map is broken:` names the mistake. Fix the file; no restart needed |

@@ -3,7 +3,7 @@
 What a manager does after clicking a dashboard link: log in through the web form, open the
 pages, get the CSS/JS the pages reference (served by nginx from the static volume), mark a
 finding false positive through the close form. Plus a scan import, waited for until the
-imported findings are visible through the API (post-processing on the upgraded libraries),
+imported findings are visible through the API (post-processing),
 not only until the HTTP 201.
 
 Needs the DefectDojo stack up and seeded (make defectdojo-up defectdojo-seed). Targets are
