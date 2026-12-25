@@ -3,10 +3,9 @@
 #
 #   tests/defectdojo/run_unittests.sh IMAGE OUTFILE [TEST_LABEL ...]
 #
-# Starts a throwaway Docker network + Postgres (this repo's repo-scan-postgres
-# image, or $PG_IMAGE), runs IMAGE like upstream's /app/unit-tests.sh but
-# without `makemigrations` (`migrate`, then `manage.py test unittests -v 2`),
-# with the same environment for every image, and writes to OUTFILE the sorted,
+# Builds the overlay image, starts a throwaway Docker network + Postgres (this repo's
+# repo-scan-postgres image, or $PG_IMAGE), runs IMAGE like upstream's unit-tests.sh
+# but without `makemigrations`, with the same environment for every image, and writes to OUTFILE the sorted,
 # unique ids of the failing/erroring tests, one per line, normalised from
 # Django's `test_name (module.Class.test_name)` to `module.Class.test_name`
 # (a failing subTest keeps its description: `module.Class.test_name (param='v')`,
@@ -19,20 +18,19 @@
 # TEST_LABEL (default `unittests`) narrows the run, e.g. for debugging the
 # runner: `unittests.test_utils`.
 #
-# Environment as in upstream's unit-test CI (docker-compose.override.unit_tests_cicd.yml
-# of 2.40.3): DD_DEBUG=True, DD_LOG_LEVEL=ERROR, the default sqla+sqlite Celery
-# broker (no Redis), and a go-httpbin container reachable as `webhook.endpoint`
-# for the webhook notification tests.
+# The image is first extended by Dockerfile.unittests (the release image has no
+# unittests/, tests/, docs/ or requirements-dev.txt; they come from the source tag,
+# checksum-verified, never dojo/). Environment as in upstream's unit-test CI
+# (docker-compose.override.unit_tests_cicd.yml of 3.6.201): DD_DEBUG=True,
+# DD_LOG_LEVEL=ERROR, an in-process (memory) Celery broker, no cache backend,
+# DD_V3_FEATURE_LOCATIONS=False, no product-grade debounce, and a go-httpbin
+# container reachable as `webhook.endpoint` for the webhook notification tests.
 # Upstream CI bind-mounts the source checkout as a writable /app, and the suite
-# writes into it (the sqlite broker file, vcr cassettes under /app/unittests/vcr,
-# a scan file opened "r+"); in the image /app is owned by root, so the suite runs
-# as root, for every image alike. Running as uid 1001 is the smoke test's job.
+# writes into it; in the image /app is owned by root, so the suite runs as root,
+# for every image alike. Running as uid 1001 is the smoke test's job.
 # Upstream's PYTHONWARNINGS=error is NOT set: a deprecation warning of an
-# upgraded library is not a functional failure. The docs/ tree is not in the
-# image, so test_parsers' documentation checks fail on every image.
-# Before the tests, decode_vcr_cassettes.py stores the JIRA vcr cassettes with
-# decompressed bodies (vcrpy's decode_compressed_response, for every image):
-# the shipped gzip bodies cannot be replayed under urllib3 2 (see that file).
+# upgraded library is not a functional failure.
+# The suite runs with --parallel (as upstream's main phase does).
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
@@ -52,18 +50,23 @@ net="$name-net"
 db="$name-db"
 web="$name-webhook"
 app="$name-app"
-# Same image and digest as upstream's unit-test CI (2.40.3).
-webhook_image="mccutchen/go-httpbin:v2.15.0@sha256:24528cf5229d0b70065ac27e6c9e4d96f5452a84a3ce4433e56573c18d96827a"
+overlay="$name-overlay"
+# Same image and digest as upstream's unit-test CI (3.6.201).
+webhook_image="mccutchen/go-httpbin:2.18.3@sha256:3992f3763e9ce5a4307eae0a869a78b4df3931dc8feba74ab823dd2444af6a6b"
 
 cleanup() {
     docker rm -f "$app" "$web" "$db" >/dev/null 2>&1 || true
     docker network rm "$net" >/dev/null 2>&1 || true
+    docker rmi "$overlay" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 start=$(date +%s)
 echo "== DefectDojo unit tests: image $image, postgres $pg_image, labels: $labels"
+
+docker build --quiet --platform linux/amd64 --build-arg BASE_IMAGE="$image" \
+    -t "$overlay" -f "$here/Dockerfile.unittests" "$here" >/dev/null
 
 docker network create "$net" >/dev/null
 docker run -d --name "$db" --network "$net" \
@@ -78,16 +81,21 @@ docker run -d --name "$web" --network "$net" --network-alias webhook.endpoint \
 set +e
 docker run --name "$app" --network "$net" \
     --user 0:0 --entrypoint bash \
-    -v "$here/decode_vcr_cassettes.py:/opt/ddut/decode_vcr_cassettes.py:ro" \
     -e DD_DATABASE_URL="postgresql://defectdojo:defectdojo@$db:5432/defectdojo" \
     -e DD_SECRET_KEY=unit-tests-only-not-a-secret \
     -e DD_CREDENTIAL_AES_256_KEY=unit-tests-only-aes-key-00000000 \
     -e DD_DEBUG=True \
     -e DD_LOG_LEVEL=ERROR \
-    "$image" -c "/wait-for-it.sh $db:5432 -t 120 --strict \
-        && cd /app && python manage.py migrate --no-input \
-        && python /opt/ddut/decode_vcr_cassettes.py /app/unittests/vcr \
-        && python manage.py test $labels -v 2 --no-input" \
+    -e DD_CELERY_BROKER_URL= \
+    -e DD_CELERY_BROKER_SCHEME=memory \
+    -e DD_CELERY_BROKER_PATH= \
+    -e DD_CACHE_URL= \
+    -e DD_JIRA_EXTRA_ISSUE_TYPES=Vulnerability \
+    -e DD_V3_FEATURE_LOCATIONS=False \
+    -e DD_PRODUCT_GRADE_DEBOUNCE_SECONDS=0 \
+    -e DD_SETTINGS_CACHE_L1_TTL=30 \
+    "$overlay" -c "/wait-for-it.sh $db:5432 -t 120 --strict \
+        && cd /app && python manage.py test $labels -v 2 --no-input --parallel" \
     >"$log" 2>&1
 rc=$?
 set -e

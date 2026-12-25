@@ -1,4 +1,4 @@
-# TEST ONLY: a real DefectDojo 2.40.3 to demonstrate and test the sync end to end.
+# TEST ONLY: a real DefectDojo 3.6.201 to demonstrate and test the sync end to end.
 # It runs the hardened repo-scan-defectdojo / repo-scan-defectdojo-nginx images (built from
 # docker/defectdojo*, gated by `make scan-defectdojo`, shipped separately by `make save-defectdojo`;
 # they are not part of `make save` (that tarball holds the four main images).
@@ -10,11 +10,15 @@
 #   docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo ...
 # Use `make defectdojo-up`, `make defectdojo-seed`, `make defectdojo-down`.
 #
-# Services follow DefectDojo's own 2.40.3 docker-compose.yml, minus the
+# Services follow DefectDojo's own 3.6.201 docker-compose.yml, minus the
 # extra_settings bind mount. Its database and Celery broker run on this project's
 # hardened repo-scan-postgres / repo-scan-valkey images (already in the air-gap
 # bundle, 0 fixable HIGH/CRITICAL) instead of upstream postgres / redis.
 # The DefectDojo images are published for linux/amd64 only (emulated on arm64).
+# Another compose file may add DD_KEYCLOAK_* (or any DD_*) variables to the
+# services below: Compose merges `environment` maps from several -f files.
+# The volumes are named dd36_*: a volume written by DefectDojo 2.40 is neither
+# opened nor migrated by 3.6.
 
 x-dd-django: &dd-django
   image: ${DD_DJANGO_IMAGE:-${IMAGE_REGISTRY:-ghcr.io/abralock}/repo-scan-defectdojo:${IMAGE_TAG:-latest}}
@@ -25,11 +29,12 @@ x-dd-django: &dd-django
     DD_ALLOWED_HOSTS: "*"
     DD_DATABASE_URL: postgresql://defectdojo:${DD_DB_PASSWORD:?set DD_DB_PASSWORD in .env}@dd-postgres:5432/defectdojo
     DD_CELERY_BROKER_URL: redis://dd-redis:6379/0
+    DD_CACHE_URL: redis://dd-redis:6379/1
     DD_SECRET_KEY: ${DD_SECRET_KEY:?set DD_SECRET_KEY in .env}
     DD_CREDENTIAL_AES_256_KEY: ${DD_CREDENTIAL_AES_256_KEY:?set DD_CREDENTIAL_AES_256_KEY in .env}
     DD_DATABASE_READINESS_TIMEOUT: "30"
   volumes:
-    - dd_media:/app/media
+    - dd36_media:/app/media
   depends_on:
     - dd-postgres
     - dd-redis
@@ -48,7 +53,7 @@ services:
     ports:
       - "127.0.0.1:${DD_PORT:-8080}:8080"
     volumes:
-      - dd_media:/usr/share/nginx/html/media
+      - dd36_media:/usr/share/nginx/html/media
     depends_on:
       - dd-uwsgi
 
@@ -95,7 +100,7 @@ services:
       POSTGRES_USER: defectdojo
       POSTGRES_PASSWORD: ${DD_DB_PASSWORD:?set DD_DB_PASSWORD in .env}
     volumes:
-      - dd_postgres:/var/lib/postgresql/data
+      - dd36_postgres:/var/lib/postgresql/data
 
   dd-redis:
     image: ${IMAGE_REGISTRY:-ghcr.io/abralock}/repo-scan-valkey:${IMAGE_TAG:-latest}
@@ -114,5 +119,5 @@ services:
     restart: "no"
 
 volumes:
-  dd_postgres:
-  dd_media:
+  dd36_postgres:
+  dd36_media:
