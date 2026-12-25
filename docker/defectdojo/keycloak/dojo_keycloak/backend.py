@@ -17,7 +17,7 @@ from .models import KeycloakIdentity
 
 logger = logging.getLogger(__name__)
 
-CLOCK_LEEWAY_SECONDS = 30  # how far Keycloak's clock may differ from ours
+CLOCK_LEEWAY_SECONDS = 30  # how far Keycloak's clock, or that of another DefectDojo host, may differ from ours
 
 FAILED = "Sign-in failed, please try again"
 NO_USERNAME = "Keycloak did not send a usable username. Ask an administrator."

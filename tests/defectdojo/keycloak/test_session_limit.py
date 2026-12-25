@@ -69,6 +69,21 @@ class SessionLimitTest(SignInTestCase):
     def test_clock_set_back_ends_the_session(self):
         self.assertEnded(self.get_at(-HOUR))
 
+    def test_small_clock_difference_is_allowed(self):
+        """The sign-in time may lie up to 30 seconds ahead; the end after 12 hours does not move."""
+        for ahead, accepted in [(20, True), (30, True), (31, False), (120, False)]:
+            with self.subTest(ahead=ahead):
+                self.client = Client()
+                self.kc.sign_in(self.client)
+                self.start = self.client.session[KEY]
+                response = self.get_at(-ahead)
+                if accepted:
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(self.get_at(12 * HOUR - 1).status_code, 200)
+                    self.assertEnded(self.get_at(12 * HOUR))
+                else:
+                    self.assertEnded(response)
+
     def test_signing_in_again_starts_a_new_12_hours(self):
         self.set_timestamp(self.start - 11 * HOUR)
         self.kc.sign_in(self.client)
