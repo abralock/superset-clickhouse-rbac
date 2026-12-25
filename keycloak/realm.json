@@ -1,0 +1,135 @@
+{
+  "realm": "defectdojo",
+  "enabled": true,
+  "displayName": "DefectDojo demo (test only)",
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "resetPasswordAllowed": false,
+  "groups": [
+    {
+      "name": "dojo-payments"
+    },
+    {
+      "name": "dojo-retail"
+    },
+    {
+      "name": "dojo-admins"
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "defectdojo",
+      "name": "DefectDojo (test only)",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${DD_KEYCLOAK_CLIENT_SECRET}",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "http://localhost:${DD_PORT}/oidc/callback/"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "protocolMappers": [
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "false",
+            "id.token.claim": "true",
+            "access.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "id": "d0d0d0d0-0000-4000-8000-000000000001",
+      "username": "kc_payments",
+      "enabled": true,
+      "email": "kc_payments@example.local",
+      "emailVerified": true,
+      "firstName": "Demo",
+      "lastName": "Payments",
+      "requiredActions": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${KEYCLOAK_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ],
+      "groups": [
+        "/dojo-payments"
+      ]
+    },
+    {
+      "id": "d0d0d0d0-0000-4000-8000-000000000002",
+      "username": "kc_retail",
+      "enabled": true,
+      "email": "kc_retail@example.local",
+      "emailVerified": true,
+      "firstName": "Demo",
+      "lastName": "Retail",
+      "requiredActions": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${KEYCLOAK_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ],
+      "groups": [
+        "/dojo-retail"
+      ]
+    },
+    {
+      "id": "d0d0d0d0-0000-4000-8000-000000000003",
+      "username": "kc_admin",
+      "enabled": true,
+      "email": "kc_admin@example.local",
+      "emailVerified": true,
+      "firstName": "Demo",
+      "lastName": "Admin",
+      "requiredActions": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${KEYCLOAK_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ],
+      "groups": [
+        "/dojo-admins"
+      ]
+    },
+    {
+      "id": "d0d0d0d0-0000-4000-8000-000000000004",
+      "username": "kc_nogroup",
+      "enabled": true,
+      "email": "kc_nogroup@example.local",
+      "emailVerified": true,
+      "firstName": "Demo",
+      "lastName": "No Group",
+      "requiredActions": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${KEYCLOAK_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ],
+      "groups": []
+    }
+  ]
+}

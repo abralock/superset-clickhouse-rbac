@@ -1,0 +1,6 @@
+# TEST ONLY: which Keycloak group opens which Product Types (docker-compose.keycloak.yml).
+# Group and Product Type names must match exactly. Read again at every sign-in.
+staff_groups: [dojo-admins]          # is_staff: sees and edits everything
+groups:
+  dojo-payments: [gateway, billing, fraud]     # Product Type names, exact
+  dojo-retail:   [storefront, loyalty]

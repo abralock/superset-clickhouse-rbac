@@ -1,0 +1,54 @@
+# TEST ONLY: a Keycloak 26.4 in development mode, and Keycloak sign-in switched on in the
+# test DefectDojo (docker-compose.defectdojo.yml), which stays without it unless this file is used.
+# The upstream image: not hardened by us, not in the air-gap files. Inside the company, use the
+# corporate Keycloak instead.
+#
+#   make keycloak-up     (Keycloak http://localhost:${KEYCLOAK_PORT:-8180}, console: admin / KEYCLOAK_ADMIN_PASSWORD)
+#   make keycloak-down
+#
+# keycloak/realm.json holds the realm: the client, the groups and the users kc_payments, kc_retail,
+# kc_admin and kc_nogroup (password KEYCLOAK_DEMO_PASSWORD). Keycloak fills in its ${...} placeholders
+# from the environment below while importing. Its database lives in the container, so every new
+# container imports the file again. The users have fixed ids there: DefectDojo links accounts to
+# that id, and with new ids it would refuse the demo users of the previous container.
+# The defaults below suit a port on 127.0.0.1 only.
+
+x-dd-keycloak: &dd-keycloak
+  environment:
+    DD_KEYCLOAK_ENABLED: "true"
+    # The realm as the browser sees it, and as the DefectDojo containers reach it.
+    DD_KEYCLOAK_ISSUER: http://localhost:${KEYCLOAK_PORT:-8180}/realms/defectdojo
+    DD_KEYCLOAK_INTERNAL_URL: http://keycloak:8080/realms/defectdojo
+    DD_KEYCLOAK_CLIENT_ID: defectdojo
+    DD_KEYCLOAK_CLIENT_SECRET: ${DD_KEYCLOAK_CLIENT_SECRET:-dev-only-keycloak-client-secret}
+    DD_KEYCLOAK_GROUP_MAP: /etc/dojo-keycloak/groups.yaml
+  volumes:
+    # The directory, not the file: an editor that replaces the file would leave a
+    # file mount on the old content until the container is recreated.
+    - ./keycloak:/etc/dojo-keycloak:ro
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4
+    profiles: ["keycloak"]
+    command: ["start-dev", "--import-realm"]
+    mem_limit: 1g
+    ports:
+      - "127.0.0.1:${KEYCLOAK_PORT:-8180}:8080"
+    volumes:
+      - ./keycloak/realm.json:/opt/keycloak/data/import/realm.json:ro
+    environment:
+      KC_HOSTNAME: http://localhost:${KEYCLOAK_PORT:-8180}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      # For the placeholders in realm.json:
+      DD_PORT: ${DD_PORT:-8080}
+      DD_KEYCLOAK_CLIENT_SECRET: ${DD_KEYCLOAK_CLIENT_SECRET:-dev-only-keycloak-client-secret}
+      KEYCLOAK_DEMO_PASSWORD: ${KEYCLOAK_DEMO_PASSWORD:-demo}
+
+  # Every DefectDojo service that loads the Django settings.
+  dd-uwsgi: *dd-keycloak
+  dd-celerybeat: *dd-keycloak
+  dd-celeryworker: *dd-keycloak
+  dd-initializer: *dd-keycloak
