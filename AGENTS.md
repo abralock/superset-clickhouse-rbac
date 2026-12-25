@@ -682,10 +682,13 @@ groups:
 ```
 
 - It is read again at every sign-in; no restart is needed. Only these two keys are allowed. A leading `/` in a group name
-  is ignored, so `/dojo-payments` and `dojo-payments` are the same group; a subgroup sent with its full path is
+  is ignored, so `/dojo-payments` and `dojo-payments` are the same group. Otherwise names must be equal: with the full
+  group path on (below), a plain name matches only the top-level group, and a subgroup is written with its path:
   `parent/child`.
 - At each sign-in the person's Product Type memberships and `is_staff` follow their groups. Memberships an administrator
   granted by hand are never removed. `is_superuser` is never granted.
+- Removing a membership by hand does not last while one of the person's groups still gives it: the next sign-in adds it
+  again. To take a Product Type away, change the person's groups or the mapping file.
 - No matching group: the person can sign in and sees nothing. A Product Type name that does not exist is skipped with a
   WARNING.
 - These are DefectDojo's rights only. What a person sees in Superset still depends on their Superset roles (§4): keep both
@@ -696,7 +699,9 @@ groups:
 1. An OpenID Connect client: **confidential** (client authentication on), only the **standard flow**, **PKCE `S256`**, ID
    tokens signed with **RS256** (Keycloak's default).
 2. Valid redirect URL: exactly `https://<defectdojo>/oidc/callback/` (with the slash at the end).
-3. A **Group Membership** mapper on the client: claim name `groups`, **Add to ID token** on.
+3. A **Group Membership** mapper on the client: claim name `groups`, **Add to ID token** on, **Full group path** on.
+   With the full path off, the subgroup `/team-x/dojo-admins` arrives as `dojo-admins` and matches the staff group:
+   whoever may create subgroups in the realm could make themselves staff.
 4. The default client scopes `profile` and `email` (they send `preferred_username`, name and email).
 5. The client ID, the client secret and the realm URL, and the names of the groups.
 6. A network path from the **DefectDojo server itself** to Keycloak, not only from the browsers. DefectDojo asks Keycloak
@@ -738,6 +743,10 @@ groups:
 **Known limits:**
 
 - A change of groups or of the mapping file takes effect at the person's next sign-in, at most 12 hours later.
+- **Leaving a staff group removes staff status and the memberships the groups gave, not what the person set up while they
+  were staff.** Staff can add themselves or others as members of Product Types and Products (these count as granted by
+  hand and stay), and create local accounts with a password, outside Keycloak and the 12 hours. After removing someone
+  from a staff group, review the memberships and the local accounts they added.
 - Disabling a person in Keycloak does not end their open DefectDojo session. Deactivate the account **in DefectDojo** to
   cut it at once.
 - Signing out of DefectDojo does not sign out of Keycloak: the next click on the button may sign the person in again
@@ -769,7 +778,8 @@ make keycloak-down    # removes Keycloak; DefectDojo goes on without the button
   `gunzip -c keycloak-26.4-amd64.tar.gz | docker load`. We neither harden nor scan it, and it runs in development mode:
   never use it for real accounts.
 - An edit of `keycloak/groups.yaml` applies at the next sign-in. An edit of `keycloak/realm.json`, `DD_PORT`,
-  the passwords or the client secret needs `make keycloak-down keycloak-up`.
+  the passwords or the client secret needs `make keycloak-down keycloak-up`: only a new Keycloak container reads
+  `realm.json`.
 - `KEYCLOAK_PORT` is part of the issuer. After a change, run `make keycloak-down keycloak-up` **and** delete the `kc_*` accounts
   in the test DefectDojo (Users, as the local admin), or they are refused with "An account named ... already exists". Or
   change the port back.
@@ -1140,7 +1150,7 @@ are unchanged.
 | Login page: "Sign-in with Keycloak is not configured correctly. Ask an administrator or use a local login." | the mapping file (`DD_KEYCLOAK_GROUP_MAP`) became unreadable or invalid after the start. The log line `the group map is broken:` names the mistake. Fix the file; no restart needed |
 | "Accounts that sign in with Keycloak cannot have an API token", or "you don't have permission" on the API key page | by design (§5). Use a local account for scripts. An administrator who ticks "Reset API token" on a Keycloak account gets the same refusal; the other changes of that form are saved |
 | Keycloak shows "Invalid parameter: redirect_uri" | the redirect URL is not registered for the client. Behind a TLS proxy, `http://` instead of `https://` in it means `DD_SECURE_PROXY_SSL_HEADER=True` is missing. Test Keycloak: `DD_PORT` changed after Keycloak was created, run `make keycloak-down keycloak-up` |
-| A Keycloak user signs in and sees no Product Types | no group of theirs is in the mapping file, or the log says `has no 'groups' list` (the Group Membership mapper is missing or not added to the ID token) or `names Product Type '...', which does not exist` (names must match exactly). After a fix the person must sign in again |
+| A Keycloak user signs in and sees no Product Types | no group of theirs is in the mapping file (a subgroup needs its path, `parent/child`), or the log says `has no 'groups' list` (the Group Membership mapper is missing or not added to the ID token) or `names Product Type '...', which does not exist` (names must match exactly). After a fix the person must sign in again |
 | DefectDojo does not start: `ImproperlyConfigured: DD_KEYCLOAK_...` | sign-in is enabled and that setting is missing or its file cannot be read or is invalid; the message names it (§5) |
 | No "Login with Keycloak" button | `DD_KEYCLOAK_ENABLED` is not `true` in the uwsgi container, an own `local_settings.py` lacks the two lines (§5), or the image is not ours (upstream or 2.40). Test setup: `make defectdojo-up` switched it off, run `make keycloak-up` |
 | ClickHouse init did not run | init scripts run only on an **empty** data volume; `make reset` (destroys data) or apply the SQL manually |

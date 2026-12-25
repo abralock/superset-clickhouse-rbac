@@ -25,6 +25,18 @@ class GroupMapTest(SimpleTestCase):
         self.assertFalse(m.is_staff([]))
         self.assertFalse(m.is_staff(["dojo-payments"]))
 
+    def test_subgroup_matches_only_with_its_path(self):
+        m = load(SAMPLE)
+        for group in ["/team-x/dojo-admins", "team-x/dojo-admins", "/dojo-admins/team-x", "//dojo-admins"]:
+            with self.subTest(group=group):
+                self.assertFalse(m.is_staff([group]))
+        self.assertEqual(m.product_types_for(["/team-x/dojo-payments"]), set())
+        m = load(self._write("staff_groups: [team-x/dojo-admins]\ngroups:\n  /team-x/g: [a]\n"))
+        self.assertTrue(m.is_staff(["/team-x/dojo-admins"]))
+        self.assertFalse(m.is_staff(["/dojo-admins"]))
+        self.assertEqual(m.product_types_for(["/team-x/g"]), {"a"})
+        self.assertEqual(m.product_types_for(["/g"]), set())
+
     def test_leading_slash_in_file(self):
         m = load(self._write("groups:\n  /g: [a]\n"))
         self.assertEqual(m.product_types_for(["g"]), {"a"})
