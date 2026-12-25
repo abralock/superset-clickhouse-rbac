@@ -1,4 +1,4 @@
-"""End-to-end: real DefectDojo 2.40.3 -> dd_sync -> ClickHouse view -> Superset RLS.
+"""End-to-end: real DefectDojo (3.6, or 2.40 in CI's sync-defectdojo-2-40) -> dd_sync -> ClickHouse view -> Superset RLS.
 
 Needs the stack + DefectDojo up, seeded and fully synced (make defectdojo-up
 defectdojo-seed sync-full rbac). Every test restores what it changed in `finally` and

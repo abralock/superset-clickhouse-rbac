@@ -43,7 +43,7 @@ flowchart TD
 
 ## What it looks like
 
-These screenshots come from the local demo stack (DefectDojo 2.40.3, Superset 6.1.0). Two Trivy reports were
+These screenshots come from the local demo stack (DefectDojo 2.40.3, the corporate version, and Superset 6.1.0; DefectDojo 3.6 looks slightly different). Two Trivy reports were
 imported with the `reimport-scan` request from AGENTS.md §5, once with `engagement_name=gitlab:payments-api` and
 once with `engagement_name=azure:payments-api`, into the same Product `payments-api`.
 

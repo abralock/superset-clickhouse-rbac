@@ -240,7 +240,7 @@ existing rule keeps working.
       **same window** as the switch. Otherwise division users see an empty dashboard (fail-closed, but an outage).
 - [ ] **Does your Airflow allow a DAG folder with a sub-package** (`dd_sync/`)? If not, put the contents of
       `dd_sync/` next to the DAG file and fix the import in `defectdojo_clickhouse_sync.py`.
-      Also needed: Airflow 2.10, and DefectDojo 2.40 (API v2); the DAG uses only the standard library and `requests`.
+      Also needed: Airflow 2.10 or 3.x, and DefectDojo 2.40 or 3.x (API v2); the DAG uses only the standard library and `requests`.
 
 DefectDojo vocabulary: **Product Type** = product suite, **Product**, **Engagement** = repo, **Test type** =
 defect type.
@@ -285,9 +285,13 @@ more than one division`. Delete the wrong row to fix it.
 1. Copy `airflow/dags/` (`defectdojo_clickhouse_sync.py`, `dd_sync/` and the hidden file `.airflowignore`) into
    the DAG folder. `.airflowignore` lists `dd_sync/`, so Airflow never parses the package modules as DAG files
    (without it they show up as DAG import errors when `dag_discovery_safe_mode` is off).
-2. In **DefectDojo**, create a service user and give it the **global role Reader, granted directly to the
-   user (not through a group)**. Create an API v2 token for it (User profile, API v2 key).
-   Without the direct global role, findings of Products the user cannot see (including deleted Products) are
+2. In **DefectDojo**, create a service user that sees every Product:
+   - **2.40:** give it the **global role Reader, granted directly to the user (not through a group)**.
+   - **3.x open source** (no roles): give it **staff status** on its edit page, as a superuser. Its token can then also
+     edit and delete, so protect it well.
+
+   Create an API v2 token for it (User profile, API v2 key). It must be a local user: accounts that sign in with
+   Keycloak cannot have a token. Without the global role or staff status, findings of Products the user cannot see (including deleted Products) are
    never removed from the dashboard (the sync logs two WARNINGs).
 3. In **Airflow** (Admin, Connections) create:
 
@@ -352,7 +356,7 @@ see AGENTS.md §9.
 
 Known behaviour (accepted risk, AGENTS.md §8): HTML rendering applies to **every** column of the table, not only
 the link. `title`, `product` (Product name), `repo` (Engagement name), `source` (a finding tag, for repos without a name prefix) and `defect_type` (Test type
-name) come from DefectDojo, where users with Writer rights (and imported scanner reports) control them. The sanitiser removes
+name) come from DefectDojo, where users with Writer rights (2.40) or members of the Product Type (3.x), and imported scanner reports, control them. The sanitiser removes
 scripts and event handlers, but `<a href>` links and `<img src>` images survive, so such a user can show a link
 or a remote image to every viewer of that division. Turning rendering off would also kill the review link.
 
@@ -361,7 +365,7 @@ or a remote image to every viewer of that division. Turning rendering off would 
 Repeat **Step 8** with the three test users, against the new data: `test_payments` sees only payments rows and
 the same total as `SELECT count() FROM security.repo_scan_results WHERE division='payments'`;
 `test_leadership` sees all; `test_nobody` sees nothing. Then click a link as a payments user: DefectDojo opens
-the finding page; the same URL as a retail DefectDojo user answers 403.
+the finding page; the same URL as a retail DefectDojo user shows *403 Forbidden*.
 
 ---
 

@@ -17,10 +17,11 @@ TRIVY    := docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v triv
 .PHONY: defectdojo-check-worker up down reset build migrate test-unit test-integration rbac rbac-prod verify scan scan-images scan-defectdojo scan-airflow scan-repo logs save save-defectdojo save-airflow sync sync-full \
         defectdojo-up defectdojo-seed defectdojo-down keycloak-up keycloak-down test-keycloak airflow-demo dag-check
 
-# Test-only DefectDojo 2.40.3 (hardened images: DD_IMAGES, own scan/save targets).
+# Test-only DefectDojo 3.6.201 (hardened images: DD_IMAGES, own scan/save targets).
 DDCOMPOSE   := docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo
 DD_SERVICES := dd-postgres dd-redis dd-initializer dd-uwsgi dd-celerybeat dd-celeryworker defectdojo-nginx
 
+# The integration tests join this network: another COMPOSE_PROJECT_NAME needs DD_NETWORK=<project>_default.
 DD_NETWORK ?= repo-scan-dashboard_default
 TESTPY    = docker run --rm --network $(DD_NETWORK) --env-file .env $(TEST_ENV) -e PYTHONPATH=/src/airflow/dags -v $(CURDIR):/src -w /src python:3.12-slim
 
@@ -119,13 +120,13 @@ sync:                 ## Incremental DefectDojo -> ClickHouse sync (profile "syn
 sync-full:            ## Full DefectDojo -> ClickHouse sync with tombstones
 	$(COMPOSE) run --rm dd-sync full
 
-defectdojo-up: .env   ## Test only: start DefectDojo 2.40.3 and wait for its API (first start: minutes)
+defectdojo-up: .env   ## Test only: start DefectDojo 3.6.201 and wait for its API (first start: minutes)
 	@# A first start can fail with "failed to mkdir ... file exists": Docker races while several
-	@# containers populate the new shared dd_media volume. A second `up` succeeds.
+	@# containers populate the new shared dd36_media volume. A second `up` succeeds.
 	$(DDCOMPOSE) up -d $(DD_SERVICES) || $(DDCOMPOSE) up -d $(DD_SERVICES)
 	@# The API answers long before dd-initializer has migrated the DB and created the
 	@# admin user, so wait for the initializer to exit 0 first, then for the API.
-	@# DRF answers an anonymous /api/v2/ with 403 in 2.40.3 (session auth listed first), not 401.
+	@# DRF answers an anonymous /api/v2/ with 403 (session auth listed first), not 401.
 	@echo "waiting for dd-initializer and http://localhost:$(DD_PORT)/api/v2/ (timeout 900 s)"
 	@deadline=$$(( $$(date +%s) + 900 )); \
 	while [ $$(date +%s) -lt $$deadline ]; do \
