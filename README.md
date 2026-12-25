@@ -92,28 +92,41 @@ The Superset users of the same name have the matching `Div_*` role.
 
 ## DefectDojo demo
 
-Prerequisite: the quick start above has run.
+Prerequisites: the quick start above has run, and `make keycloak-up` for the Keycloak sign-in (without it, use the
+local DefectDojo user `payments_manager`).
 
-1. **Open the dashboard as `payments_manager`** (Superset login, password `Passw0rd!`). The table
+DefectDojo 3.6 shows other names for two levels: **Organization** is the Product Type (product suite) and **Asset** is
+the Product (repo). The API and these docs keep the old names.
+
+1. **Sign in to DefectDojo** with *Login with Keycloak*, as `kc_payments` (password `demo`).
+   ![DefectDojo login page with the Keycloak button](docs/images/defectdojo-36/01-login-with-keycloak.png)
+   ![Keycloak sign-in form](docs/images/defectdojo-36/02-keycloak-form.png)
+2. **They see only their suites**, `billing`, `fraud` and `gateway`, and in them one Product per repo, named
+   `<suite>:<repo>`.
+   ![The payments user's product suites](docs/images/defectdojo-36/03-payments-user-suites.png)
+   ![Products named suite:repo](docs/images/defectdojo-36/04-products-suite-repo.png)
+3. **Open the dashboard as `payments_manager`** (Superset login, password `Passw0rd!`). The table
    **Findings to review** lists open findings with a link per finding. Only payments rows appear.
-   ![Superset dashboard as payments_manager](docs/images/defectdojo-demo/01-superset-findings-to-review.png)
-2. **Click a link** (`#189` here). DefectDojo opens at `<DD_PUBLIC_URL>/finding/<id>`; log in as
-   `payments_manager` there too.
-   ![DefectDojo finding page](docs/images/defectdojo-demo/02-defectdojo-finding-page.png)
-3. **Mark it false positive** with a note: menu, *Close Finding*, tick *False positive*, add the note, submit.
-   ![Close Finding form](docs/images/defectdojo-demo/03-defectdojo-mark-false-positive.png)
-   ![Finding after the change](docs/images/defectdojo-demo/04-defectdojo-after-false-positive.png)
-4. **Run `make sync`** (or wait for the 15-minute schedule) and reload the dashboard. Open findings drop
-   by one (159 to 158) and **Marked false positive (last 30 days)** goes up by one (11 to 12); the finding
+   ![Superset dashboard before the change](docs/images/defectdojo-36/09-superset-before.png)
+   ![Findings to review](docs/images/defectdojo-36/08-superset-findings-to-review.png)
+4. **Click a link** (`#2001` here). DefectDojo opens at `<DD_PUBLIC_URL>/finding/<id>`.
+   ![DefectDojo finding page](docs/images/defectdojo-36/10-finding.png)
+5. **Mark it false positive** with a note: menu, *Close Finding*, tick *False Positive*, add the note, submit. Any
+   member of the suite can do this in 3.6; on 2.40 it needs the Writer role.
+   ![Close Finding form](docs/images/defectdojo-36/11-mark-false-positive.png)
+   ![Finding after the change](docs/images/defectdojo-36/12-after-false-positive.png)
+6. **Run `make sync`** (or wait for the 15-minute schedule) and reload the dashboard. Open findings drop
+   by one (364 to 363) and **Marked false positive (last 30 days)** goes up by one (33 to 34); the finding
    leaves the table. Superset caches chart results for 5 minutes, so a chart can lag briefly
    (dashboard **⋯ → Refresh dashboard** forces fresh results).
-   ![Dashboard after the sync](docs/images/defectdojo-demo/05-superset-kpi-after-sync.png)
-5. **As `retail_manager`, open the same finding URL** in DefectDojo: it answers *403 Forbidden*. DefectDojo
-   permissions line up with the Superset divisions.
-   ![retail_manager denied](docs/images/defectdojo-demo/06-defectdojo-retail-manager-denied.png)
+   ![Dashboard after the sync](docs/images/defectdojo-36/13-superset-after-sync.png)
+7. **As `kc_retail`, open the same finding URL** in DefectDojo: no permission. DefectDojo permissions line up with
+   the Superset divisions.
+   ![The retail user is refused](docs/images/defectdojo-36/14-retail-denied.png)
 
-(Screenshots were taken with DefectDojo 2.40.3, the corporate version; 3.6 looks slightly different. They are headless, against the local demo data; the finding links point at port 8081 because
-that machine's 8080 was busy.)
+(Headless screenshots of the test setup with DefectDojo 3.6.201: demo data, plus one Trivy report imported into the Product
+`gateway:payments-api`, which the seed does not create. The same steps on 2.40.3, the corporate version, are in
+[docs/images/defectdojo-demo](docs/images/defectdojo-demo).)
 
 ## How the data gets in
 
