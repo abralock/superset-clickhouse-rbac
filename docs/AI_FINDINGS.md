@@ -20,9 +20,9 @@ It then sends the scan to `reimport-scan`, and DefectDojo compares the IDs:
 
 | In the new scan | Result |
 |---|---|
-| Same ID, other line or words | the same finding; the line is updated; false positive, out of scope and accepted risk stay |
+| Same ID, other line or words | the same finding; the line is updated; its decision stays (false positive, out of scope, accepted risk) |
 | New ID | a new finding |
-| ID not reported any more | the finding is closed, and reopened if it comes back |
+| ID not reported any more | the finding is closed, and reopened if it comes back. DefectDojo 3.6 removes an **accepted risk** when it closes a finding this way, so that one comes back open |
 
 Title, description and severity stay as they were in the first scan.
 
@@ -115,8 +115,33 @@ export DD_API_URL=https://defectdojo.example DD_API_TOKEN=...   # DD_VERIFY=/pat
 python ai_findings.py send scan.json
 ```
 
-- In a pipeline this one line replaces the calls that create findings. Keep the token in a protected variable (GitLab: masked; Azure: secret). Run it
-  for the main branch only: scans of other branches would close and reopen findings.
+- In a pipeline this one line replaces the calls that create findings. Run it for the main branch only: scans of other branches would close
+  and reopen findings. `DD_API_URL` and `DD_API_TOKEN` are pipeline variables; mark the token as masked (GitLab) or secret (Azure DevOps).
+
+  ```yaml
+  # GitLab CI
+  ai-findings:
+    script:
+      - ./your-ai-scan --output scan.json      # your own scan step
+      - python ai_findings.py send scan.json
+    rules:
+      - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  ```
+
+  ```yaml
+  # Azure DevOps Pipelines
+  - script: |
+      ./your-ai-scan --output scan.json
+      python ai_findings.py send scan.json
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    env:
+      DD_API_URL: $(DD_API_URL)
+      DD_API_TOKEN: $(DD_API_TOKEN)
+  ```
+
+- `Look again: ...` lists findings that somebody marked (for example false positive) and that are now in more places than before. The mark
+  covers the new place too, and nobody has looked at it yet.
+- `... findings sent are missing or closed ...` means that DefectDojo did not take over the scan as expected. Check that Test before relying on it.
 - The token's user must be allowed to import into the Product Type and edit its findings (2.40: Writer or higher, and the right to create Product Types
   if the first import has to create them).
 - An issue the AI misses once is closed, and reopened when it is seen again. `--keep-missing` leaves such findings open; then somebody has to close
@@ -133,17 +158,23 @@ python ai_findings.py migrate scan.json            # a preview; changes nothing
 python ai_findings.py migrate scan.json --apply
 ```
 
-- Use the scan file you just sent. An old finding is matched when its file is the same and either its line is the same or its title or
-  description contains the `name` or the route.
-- Copied to the new finding: false positive or out of scope, with a note, and the earliest found date. Then old open copies are closed. Nothing is deleted.
+- Use the scan file you just sent. The preview lists every step by finding number: open a few in DefectDojo before you add `--apply`.
+- **False positive and out of scope** are copied, with a note, only when the old finding is in the same file and its title or description names the
+  variable, or the method and the route. The same line alone is not enough: another issue can be there by now. Those are listed for you.
+- If the old findings come from the **same commit** as this scan, `--same-commit` accepts an equal line as well.
+- An old **open** copy is closed when its file is the same and its line or its text matches: the new finding has taken its place.
+- The new finding gets the earliest found date of its old copies. Nothing is deleted.
 - Old findings are looked for in the Tests of this Engagement whose title or test type equals `type`. Another name: `--old-title "AI scan"`.
-- Listed by number for you to decide: accepted risks, unclear matches, and copies that disagree. Where one copy is marked and a later copy
+- Also listed for you to decide: accepted risks, unclear matches, issues that are now in several places, and copies that disagree. Where one copy is marked and a later copy
   is open, `--marked-wins` copies the mark. Look at the preview before you use it: the mark hides the finding.
 - Running it again is safe.
 
 ## Limits
 
 - A renamed file, variable or route is a new finding.
+- **One decision covers every place with the same ID**: the same variable name twice in a file (for example in a test class and in a
+  production class), all unnamed credentials of a file, or the same method and route in two services of one repo. `send` tells you when a
+  marked finding gets more places.
 - The script refuses a `name` that looks like a key or token, but that is a guess: **a short password that looks like a word is not
   recognised**. A secret in the title or description is stored in DefectDojo like any other text.
 - The same issue in GitLab and in Azure DevOps is two findings, one per Engagement.

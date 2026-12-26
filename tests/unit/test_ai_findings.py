@@ -57,6 +57,18 @@ def test_route_forms_are_equal(path):
     assert found == "missing-sso|GET|/orders/{}"
 
 
+@pytest.mark.parametrize("path", ["src//settings.py", "src/./settings.py", "././src/settings.py"])
+def test_path_forms_are_equal(path):
+    assert finding_id("T", item(file=path), 1) == "t|src/settings.py|DB_PASSWORD"
+
+
+@pytest.mark.parametrize("bad", [{"name": ["A"]}, {"name": 5}, {"file": ["a.py"]}, {"route": {"a": 1}},
+                                 {"route": "/a", "method": ["GET"]}])
+def test_parts_of_the_id_must_be_text(bad):
+    with pytest.raises(ScanError, match="finding 1"):
+        read_scan(scan(item(**bad)))
+
+
 def test_route_without_method_and_root():
     assert finding_id("Missing SSO", {"file": "a.py", "route": "/"}, 1) == "missing-sso|ANY|/"
 
@@ -162,6 +174,8 @@ def test_unreadable_file_is_an_error_not_a_traceback(content, tmp_path, capsys):
 class FakeApi(Api):
     """Answers like DefectDojo from a list of findings, and keeps every request."""
 
+    creates = True  # an import creates the findings it does not know
+
     def __init__(self, findings=(), **answers):
         super().__init__("http://dojo.invalid", "token")
         self.findings = [dict({"steps_to_reproduce": None, "file_path": "src/settings.py"}, **f) for f in findings]
@@ -171,6 +185,13 @@ class FakeApi(Api):
     def call(self, method, path, **kw):
         self.calls.append((method, path, kw))
         if path == "reimport-scan/":
+            known = {f["unique_id_from_tool"] for f in self.findings}
+            for r in json.loads(kw["files"]["file"][1])["runs"][0]["results"]:
+                key, place = r["fingerprints"]["aiFinding/v1"], r["locations"][0]["physicalLocation"]
+                if self.creates and key not in known:
+                    self.findings.append({"id": 1000 + len(self.findings), "unique_id_from_tool": key, "active": True,
+                                          "file_path": place["artifactLocation"]["uri"], "steps_to_reproduce": None,
+                                          "line": place.get("region", {}).get("startLine")})
             return {"test": 34, "test_id": 34}
         if method == "GET":
             rows = self.answers.get("GET " + path, self.findings if path == "findings/" else [])
@@ -202,7 +223,10 @@ def test_sarif_has_one_rule_and_fingerprint_per_finding():
     assert len(rules) == 2 and all(r.startswith("hardcoded-credential-") for r in rules)
     assert [r["fingerprints"] for r in (key, password)] == [{"aiFinding/v1": ID + "API_KEY"},
                                                             {"aiFinding/v1": ID + "DB_PASSWORD"}]
-    assert rules[key["ruleId"]] == {"id": key["ruleId"], "properties": {"security-severity": "Critical"}}
+    # The name goes into the description, and so into DefectDojo's hash: without it, two findings with the
+    # same words are taken for one as soon as one of them is on a line where the other was first seen.
+    assert rules[key["ruleId"]] == {"id": key["ruleId"], "name": key["ruleId"],
+                                    "properties": {"security-severity": "Critical"}}
     assert rules[password["ruleId"]]["properties"] == {"security-severity": "High"}
     assert rules[password["ruleId"]]["fullDescription"] == {"text": "text"}
     assert password["message"] == {"text": "Password in code"}
@@ -222,7 +246,7 @@ def test_send_uses_the_hierarchy(keep_missing, close):
         "deduplication_on_engagement": "true", "close_old_findings": close}
     report = json.loads(kw["files"]["file"][1])
     assert report["runs"][0]["results"][0]["fingerprints"] == {"aiFinding/v1": ID + "DB_PASSWORD"}
-    assert result == {"sent": 1, "updated": 0, "test": 34}
+    assert result == {"sent": 1, "updated": 0, "grown": [], "test": 34}
 
 
 def test_send_updates_only_what_changed():
@@ -231,7 +255,7 @@ def test_send_updates_only_what_changed():
                    {"id": 3, "unique_id_from_tool": ID + "OLD", "line": 7}])
     result = send(api, read_scan(scan(item(line=97), item(name="API_KEY", line=50))))
     assert api.sent("PATCH") == [("findings/1/", {"line": 97})]
-    assert result == {"sent": 2, "updated": 1, "test": 34}
+    assert result == {"sent": 2, "updated": 1, "grown": [], "test": 34}
     assert all(kw["params"]["test"] == 34 for m, path, kw in api.calls if m == "GET")
 
 
@@ -267,9 +291,47 @@ def test_send_leaves_steps_written_by_a_person(items):
     assert api.sent("PATCH") == []
 
 
+@pytest.mark.parametrize("state,problem", [
+    ({}, False), ({"active": False, "is_mitigated": True}, True),
+    ({"active": False, "is_mitigated": True, "false_p": True}, False),
+    ({"active": False, "is_mitigated": True, "risk_accepted": True}, False), ({"active": False}, False)])
+def test_send_fails_when_a_sent_finding_ended_up_closed(state, problem):
+    api = FakeApi([dict({"id": 1, "unique_id_from_tool": ID + "DB_PASSWORD", "line": 42}, **state)])
+    if problem:
+        with pytest.raises(ScanError, match="1 of the 1 findings sent"):
+            send(api, read_scan(scan(item())))
+    else:
+        send(api, read_scan(scan(item())))
+
+
+def test_send_fails_when_a_sent_finding_is_missing():
+    api = FakeApi()
+    api.creates = False
+    with pytest.raises(ScanError, match="2 of the 2 findings sent"):
+        send(api, read_scan(scan(item(), item(name="API_KEY"))))
+
+
+def test_send_reports_decided_findings_with_more_places():
+    def api(**kw):
+        return FakeApi([dict({"id": 1, "unique_id_from_tool": ID + "DB_PASSWORD", "line": 42}, **kw)])
+    twice = read_scan(scan(item(), item(line=80)))
+    marked = api(false_p=True, active=False)
+    assert send(marked, twice)["grown"] == [1]
+    assert send(marked, twice)["grown"] == []
+    assert send(marked, read_scan(scan(item(line=50), item(line=90))))["grown"] == []
+    assert send(api(risk_accepted=True), twice)["grown"] == [1]
+    assert send(api(active=True), twice)["grown"] == []
+
+
+def test_findings_are_read_in_a_fixed_order():
+    api = FakeApi()
+    send(api, read_scan(scan(item())))
+    assert [kw["params"]["o"] for m, path, kw in api.calls if m == "GET"] == ["id"]
+
+
 def test_empty_complete_scan_is_sent():
     api = FakeApi()
-    assert send(api, read_scan(scan())) == {"sent": 0, "updated": 0, "test": 34}
+    assert send(api, read_scan(scan())) == {"sent": 0, "updated": 0, "grown": [], "test": 34}
     assert json.loads(api.calls[0][2]["files"]["file"][1])["runs"][0]["results"] == []
 
 
@@ -337,9 +399,12 @@ def test_send_command(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("ai_findings.api_from_env", lambda: api)
     assert main(["send", write(tmp_path / "s", scan(item())), "--keep-missing"]) == 0
     assert capsys.readouterr().out == "findings sent: 1, updated: 1, DefectDojo test: 34\n"
+    api.findings[0]["false_p"] = True
+    main(["send", write(tmp_path / "s", scan(item(), item(line=80)))])
+    assert "Look again" in capsys.readouterr().out
     assert api.calls[0][2]["data"]["close_old_findings"] == "false"
     assert main(["send", write(tmp_path / "s", scan(item(), complete=False))]) == 1
-    assert len([c for c in api.calls if c[0] == "POST"]) == 1  # the partial scan sent nothing
+    assert len([c for c in api.calls if c[0] == "POST"]) == 2  # the partial scan sent nothing
 
 
 # ---------------------------------------------------------------- migrate
@@ -364,37 +429,74 @@ def plan(old, new=None, scanned=None, **kw):
     return {key: value for key, value in result.items() if value}
 
 
+UNNAMED = "marked, but the old text does not name the issue"
+NAMED = {"title": "Db_password in Code", "line": 7}  # DefectDojo stores titles in title case
+
+
 def test_open_copies_are_closed():
-    assert plan([finding(1), finding(2)]) == {"close": [1, 2]}
+    assert plan([finding(1), finding(2, **NAMED)]) == {"close": [(1, 100), (2, 100)]}
 
 
 @pytest.mark.parametrize("state,field", [(FP, "false_p"), (OOS, "out_of_scope")])
-def test_a_mark_is_copied(state, field):
-    assert plan([finding(1, **state), finding(2, **CLOSED)]) == {"mark": [(100, field, 1)]}
+def test_a_mark_is_copied_when_the_old_text_names_it(state, field):
+    assert plan([finding(1, **dict(NAMED, **state)), finding(2, **CLOSED)]) == {"mark": [(100, field, 1)]}
+    in_description = dict(state, line=7, description="found `DB_PASSWORD`")
+    assert plan([finding(1, **in_description)]) == {"mark": [(100, field, 1)]}
 
 
-def test_a_moved_line_is_matched_by_the_name():
-    assert plan([finding(1, line=7, title="Password DB_PASSWORD in code", **FP)]) == {"mark": [(100, "false_p", 1)]}
-    assert plan([finding(1, line=7, description="found `DB_PASSWORD`")]) == {"close": [1]}
+@pytest.mark.parametrize("state", [FP, OOS, {"risk_accepted": True, "active": False}])
+def test_a_mark_on_the_same_line_only_is_left_to_a_person(state):
+    old = [finding(1, title="Test Key TEST_KEY Hardcoded", **state)]
+    assert plan(old) == {"decide": [(UNNAMED, [1])]}
+    if not state.get("risk_accepted"):
+        assert "mark" in plan(old, same_commit=True)
 
 
-@pytest.mark.parametrize("title", ["DB_PASSWORD_OLD in code", "MY_DB_PASSWORD", "x.DB_PASSWORD", "Other"])
+def test_the_name_wins_over_the_line():
+    scanned = scan(item(name="api_key", line=50), item(name="db_password", line=42))
+    new = [fresh(100, "api_key"), fresh(101, "db_password")]
+    old = finding(1, title="Hardcoded Api_key in Settings", line=42, **FP)
+    assert plan([old], new, scanned) == {"mark": [(100, "false_p", 1)]}
+    assert plan([old], new, scanned, same_commit=True) == {"mark": [(100, "false_p", 1)]}
+
+
+def test_an_ordinary_word_is_not_a_name():
+    scanned, new = scan(item(name="password")), [fresh(100, "password")]
+    old = finding(1, line=7, description="The password of a test account", **FP)
+    assert plan([old], new, scanned) == {"decide": [(UNNAMED, [1])]}
+
+
+@pytest.mark.parametrize("title", ["DB_PASSWORD_OLD in Code", "MY_DB_PASSWORD", "x.DB_PASSWORD", "Other"])
 def test_another_name_is_not_a_match(title):
     assert plan([finding(1, line=7, title=title)]) == {"decide": [("unclear", [1])]}
 
 
-def test_a_route_is_matched_in_any_form():
-    scanned = scan(route(path="/api/orders/{id}"), type="Missing SSO")
-    new = [finding(100, unique_id_from_tool="missing-sso|GET|/api/orders/{}")]
-    for text in ("GET /api/orders/:order_id has no SSO", "no SSO on /api/orders/{x}"):
-        assert plan([finding(1, file_path="src/orders.py", line=99, title=text)], new, scanned) == {"close": [1]}
-    longer = finding(1, file_path="src/orders.py", line=99, title="no SSO on /api/orders/{x}/items")
+def orders(path="/api/orders/{id}"):
+    return scan(route(path=path), type="Missing SSO"), [
+        finding(100, unique_id_from_tool=finding_id("Missing SSO", route(path=path), 1))]
+
+
+@pytest.mark.parametrize("title", ["GET /Api/Orders/:Order_id Has No SSO", "No SSO on GET /Api/Orders/{Id}",
+                                   "No SSO: Get /Api/Orders/<Int:id>"])
+def test_a_route_is_matched_in_any_form(title):
+    scanned, new = orders()
+    old = finding(1, file_path="src/orders.py", line=99, title=title, **FP)
+    assert plan([old], new, scanned) == {"mark": [(100, "false_p", 1)]}
+
+
+def test_another_route_or_method_is_not_a_match():
+    scanned, new = orders()
+    longer = finding(1, file_path="src/orders.py", line=99, title="No SSO on GET /Api/Orders/{X}/Items")
     assert plan([longer], new, scanned) == {"decide": [("unclear", [1])]}
+    post = finding(1, file_path="src/orders.py", line=10, title="POST /Api/Orders/{Id}", **FP)
+    assert plan([post], new, scanned) == {"decide": [(UNNAMED, [1])]}
 
 
 def test_two_candidates_are_unclear():
     scanned, new = scan(item(), item(name="API_KEY")), [fresh(100), fresh(101, "API_KEY")]
     assert plan([finding(1, **FP)], new, scanned) == {"decide": [("unclear", [1])]}
+    both = finding(1, description="DB_PASSWORD and API_KEY", **FP)
+    assert plan([both], new, scanned) == {"decide": [("unclear", [1])]}
 
 
 def test_other_file_is_unclear_and_closed_ones_are_not_listed():
@@ -402,30 +504,39 @@ def test_other_file_is_unclear_and_closed_ones_are_not_listed():
                  finding(3, file_path=None)]) == {"decide": [("unclear", [1, 3])]}
 
 
-@pytest.mark.parametrize("old,reason", [
-    ([finding(1, **FP), finding(2)], "some copies marked, some open"),
-    ([finding(1, **FP), finding(2, **OOS)], "different marks"),
-    ([finding(1, risk_accepted=True, active=False), finding(2)], "risk accepted"),
+@pytest.mark.parametrize("states,reason", [
+    ([FP, {}], "some copies marked, some open"),
+    ([FP, OOS], "different marks"),
+    ([{"risk_accepted": True, "active": False}, {}], "risk accepted"),
 ])
-def test_disagreeing_copies_are_left_to_a_person(old, reason):
+def test_disagreeing_copies_are_left_to_a_person(states, reason):
+    old = [finding(n, **dict(NAMED, **state)) for n, state in enumerate(states, 1)]
     assert plan(old) == {"decide": [(reason, [1, 2])]}
 
 
 def test_marked_wins_only_settles_marked_against_open():
-    assert plan([finding(1, **FP), finding(2)], marked_wins=True) == {"mark": [(100, "false_p", 1)], "close": [2]}
-    assert "decide" in plan([finding(1, **FP), finding(2, **OOS)], marked_wins=True)
-    assert "decide" in plan([finding(1, risk_accepted=True), finding(2)], marked_wins=True)
+    def pair(a, b):
+        return plan([finding(1, **dict(NAMED, **a)), finding(2, **dict(NAMED, **b))], marked_wins=True)
+    assert pair(FP, {}) == {"mark": [(100, "false_p", 1)], "close": [(2, 100)]}
+    assert "decide" in pair(FP, OOS)
+    assert "decide" in pair({"risk_accepted": True}, {})
+
+
+def test_a_mark_is_not_copied_to_several_places():
+    scanned = scan(item(), item(line=80))
+    old = [finding(1, **dict(NAMED, **FP))]
+    assert plan(old, scanned=scanned) == {"decide": [("the new finding has several places", [1])]}
 
 
 @pytest.mark.parametrize("state", [FP, OOS, {"risk_accepted": True, "active": False}])
 def test_a_decision_on_the_new_finding_stays(state):
-    assert plan([finding(1, **FP)], [fresh(100, **state)]) == {}
+    assert plan([finding(1, **dict(NAMED, **FP))], [fresh(100, **state)]) == {}
 
 
 def test_the_earliest_found_date_is_copied():
     old = [finding(1, date="2026-05-02"), finding(2, date="2026-03-01", **CLOSED), finding(3, date=None)]
     assert plan(old)["date"] == [(100, "2026-03-01")]
-    undecided = [finding(1, date="2026-05-02", **FP), finding(2, date="2026-06-01")]
+    undecided = [finding(1, date="2026-05-02", **dict(NAMED, **FP)), finding(2, date="2026-06-01")]
     assert plan(undecided)["date"] == [(100, "2026-05-02")]
     assert "date" not in plan([finding(1, date="2026-12-27")])
 
@@ -452,7 +563,7 @@ def dojo(old, new):
 def test_preview_changes_nothing():
     api = dojo([finding(1, date="2026-01-01")], [fresh(100)])
     result = migrate(api, read_scan(scan(item())))
-    assert (result["close"], result["date"]) == ([1], [(100, "2026-01-01")])
+    assert (result["close"], result["date"]) == ([(1, 100)], [(100, "2026-01-01")])
     assert {method for method, _, _ in api.calls} == {"GET"}
     params = [(path, kw["params"]) for _, path, kw in api.calls]
     assert ("engagements/", {"product": 2, "name": "gitlab", "limit": 500, "offset": 0}) in params
@@ -460,7 +571,7 @@ def test_preview_changes_nothing():
 
 
 def test_apply_marks_before_it_closes_and_a_second_run_does_nothing():
-    api = dojo([finding(1, date="2026-01-01", **FP), finding(2, line=7, title="DB_PASSWORD")], [fresh(100)])
+    api = dojo([finding(1, date="2026-01-01", **dict(NAMED, **FP)), finding(2, line=7, title="DB_PASSWORD")], [fresh(100)])
     migrate(api, read_scan(scan(item())), apply=True, marked_wins=True)
     writes = [(m, path, kw["json"]) for m, path, kw in api.calls if m != "GET"]
     assert writes == [
@@ -478,8 +589,8 @@ def test_old_title_names_the_old_test():
     api.answers["GET tests/"][0]["title"] = "AI scan"
     with pytest.raises(ScanError, match="--old-title"):
         migrate(api, read_scan(scan(item())))
-    assert migrate(api, read_scan(scan(item())), old_title="AI scan")["close"] == [1]
-    assert migrate(api, read_scan(scan(item())), old_title="Manual Code Review")["close"] == [1]
+    assert migrate(api, read_scan(scan(item())), old_title="AI scan")["close"] == [(1, 100)]
+    assert migrate(api, read_scan(scan(item())), old_title="Manual Code Review")["close"] == [(1, 100)]
 
 
 def test_migrate_before_send_stops():
@@ -499,8 +610,16 @@ def test_migrate_command_prints_numbers_only(tmp_path, monkeypatch, capsys):
     assert main(["migrate", path]) == 0
     out = capsys.readouterr().out
     assert "old findings 2: unclear" in out
-    assert re.findall(r":\s+(\d+)$", out, re.M) == ["0", "1", "1", "1"]  # marks, dates, closed, to decide
+    assert "old 1 -> new 100: close the old one" in out and "new 100: found date 2026-01-01" in out
+    assert re.findall(r":\s{2,}(\d+)$", out, re.M) == ["0", "1", "1", "1"]  # marks, dates, closed, to decide
     assert out.endswith("Preview only. Nothing was changed. Add --apply to do it.\n")
     assert not any(x in out for x in ("settings", "secret_place", "DB_PASSWORD", "Old words"))
     assert main(["migrate", path, "--apply"]) == 0
     assert "Preview" not in capsys.readouterr().out
+
+
+def test_migrate_command_shows_where_a_mark_goes(tmp_path, monkeypatch, capsys):
+    api = dojo([finding(1, **dict(NAMED, **FP))], [fresh(100)])
+    monkeypatch.setattr("ai_findings.api_from_env", lambda: api)
+    assert main(["migrate", write(tmp_path / "s", scan(item())), "--same-commit"]) == 0
+    assert "old 1 -> new 100: false positive" in capsys.readouterr().out

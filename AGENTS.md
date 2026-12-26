@@ -845,6 +845,10 @@ from type + file + variable name, or type + method + route, and sends it as a SA
 
 - **One tool name per type** (`AI <type>`). With a shared name, 2.40.3 closes the open findings of one type when another type is
   imported into the Engagement for the first time.
+- **The rule name in the SARIF file** puts the ID into the description. DefectDojo accepts the ID *or* a hash of title, line, file and
+  description; the hash is not renewed when a line moves. Without the name, two issues with the same words get mixed up: one is closed, or
+  hidden behind the other's false positive.
+- `migrate` copies a decision only when the old text names the variable, or method and route (DefectDojo stores titles in title case).
 - **One finding per ID in a report.** 3.6 drops an ID that repeats, and those findings come back as new after a move.
 - A re-import updates neither line, description nor severity of a known finding. `send` updates line, file and the list of places
   afterwards, never a status.

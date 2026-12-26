@@ -87,7 +87,8 @@ and calls it instead of creating findings itself.
 
 **`migrate`** runs once per repo, after the first `send`. It only reports what it would do unless `--apply` is given.
 
-- It pairs old and new findings by type, file and line. It copies false positive and out of scope with a note, then closes
+- (Changed after the review.) A mark is copied only when the old text names the variable, or method and route; an equal line is enough only
+  with `--same-commit`. It pairs old and new findings by type, file and line. It copies false positive and out of scope with a note, then closes
   the old finding. It deletes nothing.
 - Pairs that are unclear, copies whose marks disagree, and accepted risks are left alone and listed by finding number for
   a person to decide.

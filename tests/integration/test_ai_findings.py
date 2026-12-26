@@ -39,7 +39,7 @@ def api(dd):
 
 @pytest.fixture
 def repo(request):
-    return request.node.name.replace("test_", "").replace("_", "-")
+    return request.node.name.replace("test_", "").replace("_", "-").replace("[", "-").rstrip("]")
 
 
 def credential(name="DB_PASSWORD", line=42, **kw):
@@ -78,7 +78,7 @@ def test_moved_and_reworded_stays_one_finding(dd, api, repo):
     assert "Invented text about DB_PASSWORD" in found["description"]
     again = send(api, scan(repo, credential(line=97, title="Other words", description="Other text"),
                            credential("API_KEY", 105)))
-    assert again == {"sent": 2, "updated": 2, "test": test}
+    assert again == {"sent": 2, "updated": 2, "grown": [], "test": test}
     second = findings(dd, test)
     assert {k: f["id"] for k, f in first.items()} == {k: f["id"] for k, f in second.items()}
     assert sorted(f["line"] for f in second.values()) == [97, 105]
@@ -93,6 +93,55 @@ def test_false_positive_survives_a_moved_line(dd, api, repo):
         send(api, scan(repo, credential(line=line, title="Other words")))
         found = by_name(dd, test)
         assert (found["id"], found["false_p"], found["active"], found["line"]) == (number, True, False, line)
+
+
+# DefectDojo also takes findings for the same when title, line, file and description are equal. 2.40 stores
+# the title in title case but hashes the raw one on a re-import, so both spellings are tested.
+WORDS = pytest.mark.parametrize("words", [{"title": "Hardcoded Credential", "description": ""},
+                                          {"title": "a secret in the code", "description": ""}],
+                                ids=["title-case", "lower-case"])
+
+
+@WORDS
+def test_equal_words_on_one_line_stay_two_findings(dd, api, repo, words):
+    both = scan(repo, credential("DB_USER", **words), credential(**words))
+    test = send(api, both)["test"]
+    first = {k: f["id"] for k, f in findings(dd, test).items()}
+    for _ in range(2):
+        send(api, both)
+    second = findings(dd, test)
+    assert {k: f["id"] for k, f in second.items()} == first and len(first) == 2
+    assert all(f["active"] for f in second.values())
+
+
+@WORDS
+def test_equal_words_moving_onto_each_others_line(dd, api, repo, words):
+    names = {"A_KEY": 42, "B_KEY": 50, "C_KEY": 58}
+    test = send(api, scan(repo, credential("OTHER", 1)))["test"]  # so that all three come from a re-import too
+    first = None
+    for shift in (0, 8, 16):
+        send(api, scan(repo, *[credential(n, line - shift, **words) for n, line in names.items()]))
+        now = {n: by_name(dd, test, n) for n in names}
+        assert all(f["active"] for f in now.values())
+        assert {n: f["line"] for n, f in now.items()} == {n: line - shift for n, line in names.items()}
+        first = first or {n: f["id"] for n, f in now.items()}
+        assert {n: f["id"] for n, f in now.items()} == first
+
+
+@WORDS
+def test_a_new_issue_is_not_hidden_behind_a_false_positive(dd, api, repo, words):
+    test = send(api, scan(repo, credential("TEST_KEY", **words)))["test"]
+    dd.patch("findings/%d/" % by_name(dd, test, "TEST_KEY")["id"], {"false_p": True, "active": False, "verified": False})
+    send(api, scan(repo, credential("PROD_KEY", **words)))
+    assert by_name(dd, test, "PROD_KEY")["active"]
+    assert by_name(dd, test, "TEST_KEY")["false_p"]
+
+
+def test_decided_finding_with_a_second_place_is_reported(dd, api, repo):
+    test = send(api, scan(repo, credential()))["test"]
+    number = by_name(dd, test)["id"]
+    dd.patch("findings/%d/" % number, {"false_p": True, "active": False, "verified": False})
+    assert send(api, scan(repo, credential(), credential(line=80)))["grown"] == [number]
 
 
 def test_gone_then_back(dd, api, repo):
@@ -143,7 +192,8 @@ def test_moved_route_handler_stays_one_finding(dd, api, repo):
     assert (found["id"], found["file_path"], found["line"]) == (first["id"], "src/v2/orders.py", 5)
 
 
-def test_migrate(dd, api, repo):
+def old_test_of(dd, repo, title):
+    """(create a finding, Test number): findings made the old way, with POST /findings/."""
     pt = next((p["id"] for p in dd.list("product_types/", name=SUITE) if p["name"] == SUITE), None)
     pt = pt or dd.post_json("product_types/", {"name": SUITE})["id"]
     product = dd.post_json("products/", {"name": "%s:%s" % (SUITE, repo), "prod_type": pt, "description": "x"})["id"]
@@ -152,16 +202,22 @@ def test_migrate(dd, api, repo):
         "target_start": "2026-01-01", "target_end": "2026-12-31"})["id"]
     test_type = next(t["id"] for t in dd.list("test_types/") if t["name"] == "Manual Code Review")
     old_test = dd.post_json("tests/", {
-        "engagement": engagement, "test_type": test_type, "title": CREDENTIAL,
+        "engagement": engagement, "test_type": test_type, "title": title,
         "target_start": "2026-01-01T00:00:00Z", "target_end": "2026-12-31T00:00:00Z"})["id"]
-    names = ["OPEN_ONE", "FALSE_ONE", "SCOPE_ONE"]
-    old = {}
-    for n, name in enumerate(names):
-        old[name] = dd.post_json("findings/", {
-            "test": old_test, "found_by": [test_type], "title": "%s in code" % name, "description": "x",
+
+    def create(title, line, date, path="src/settings.py"):
+        return dd.post_json("findings/", {
+            "test": old_test, "found_by": [test_type], "title": title, "description": "x",
             "severity": "High", "numerical_severity": "S1", "active": True, "verified": False,
-            "file_path": "src/settings.py", "line": 10 + n, "date": "2026-03-0%d" % (n + 1)})["id"]
-    dd.patch("findings/%d/" % old["FALSE_ONE"], {"false_p": True, "active": False})
+            "file_path": path, "line": line, "date": date})["id"]
+    return create, old_test
+
+
+def test_migrate(dd, api, repo):
+    create, old_test = old_test_of(dd, repo, CREDENTIAL)
+    names = ["OPEN_ONE", "false_one", "SCOPE_ONE"]
+    old = {name: create("%s in code" % name, 10 + n, "2026-03-0%d" % (n + 1)) for n, name in enumerate(names)}
+    dd.patch("findings/%d/" % old["false_one"], {"false_p": True, "active": False})
     dd.patch("findings/%d/" % old["SCOPE_ONE"], {"out_of_scope": True, "active": False})
 
     # The lines moved since the old findings were made: only the name can match them.
@@ -181,9 +237,23 @@ def test_migrate(dd, api, repo):
     state = {name: by_name(dd, test, name) for name in names}
     assert {name: [f[k] for k in DECIDED if k != "is_mitigated"] for name, f in state.items()} == {
         "OPEN_ONE": [True, False, False, 170, "2026-03-01"],
-        "FALSE_ONE": [False, True, False, 171, "2026-03-02"],
+        "false_one": [False, True, False, 171, "2026-03-02"],
         "SCOPE_ONE": [False, False, True, 172, "2026-03-03"]}
     assert not any(f["active"] for f in dd.list("findings/", test=old_test))
-    notes = dd.get_json("findings/%d/notes/" % state["FALSE_ONE"]["id"])["notes"]
-    assert [n["entry"] for n in notes] == ["False positive carried over from finding %d" % old["FALSE_ONE"]]
+    notes = dd.get_json("findings/%d/notes/" % state["false_one"]["id"])["notes"]
+    assert [n["entry"] for n in notes] == ["False positive carried over from finding %d" % old["false_one"]]
     assert not any(migrate(api, now, apply=True).values())
+
+
+def test_migrate_a_route_and_leave_what_only_shares_a_line(dd, api, repo):
+    create, _ = old_test_of(dd, repo, SSO)
+    marked = create("GET /api/orders/{id} has no SSO", 99, "2026-03-01", "src/orders.py")
+    other = create("POST /api/orders/{id} has no SSO", 10, "2026-03-01", "src/orders.py")
+    for number in (marked, other):
+        dd.patch("findings/%d/" % number, {"false_p": True, "active": False})
+    now = scan(repo, sso(10), type=SSO)
+    test = send(api, now)["test"]
+    (new, _), = [(f["id"], f) for f in findings(dd, test).values()]
+    planned = migrate(api, now)
+    assert planned["mark"] == [(new, "false_p", marked)]
+    assert planned["decide"] == [("marked, but the old text does not name the issue", [other])]
