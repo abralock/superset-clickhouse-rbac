@@ -116,6 +116,7 @@ Repository layout (the same files are inside the Superset image under `/app/docs
 AGENTS.md                         this file
 README.md                         human quick start
 docs/MANUAL_SETUP.md              step-by-step manual setup of roles + RLS in the web UI
+docs/DEFECTDOJO_ACCESS.md         who sees what in DefectDojo: suites, people and groups in the web pages, with screenshots (3.6 and 2.40)
 docs/REPO_SOURCE.md               flow diagrams and screenshots of the repo source (Engagements gitlab / azure)
 docs/presentation/                leadership briefing: PowerPoint deck, the brief to recreate it, two screenshots (synthetic data)
 docker-compose.yml                full stack
@@ -831,6 +832,12 @@ make keycloak-down    # removes Keycloak; DefectDojo goes on without the button
   change the port back.
 - `make defectdojo-up` while Keycloak runs switches sign-in **off** again: rerun `make keycloak-up`. `make defectdojo-down`
   leaves Keycloak running: run `make keycloak-down` too.
+
+### Give people access in DefectDojo by hand
+
+`docs/DEFECTDOJO_ACCESS.md` shows it with screenshots. 3.6 open source has no user groups and no roles: add people to the
+Product Type's (Organization's) **Authorized Users**. 2.40: create a **Group**, add its members, give the group the role
+**Writer** (can mark false positive) or **Reader** (view only) on the Product Type.
 
 ### The Airflow sandbox (`make airflow-demo`)
 
