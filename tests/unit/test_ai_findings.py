@@ -5,12 +5,14 @@ import json
 import os
 import re
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "defectdojo"))
 
-from ai_findings import ScanError, finding_id, main, read_scan  # noqa: E402
+from ai_findings import Api, ScanError, api_from_env, finding_id, main, read_scan, send, to_sarif  # noqa: E402
 
 # Invented; joined from parts so that a secret scanner does not report this file.
 SECRETS = ["AKIA" + "IOSFODNN7EXAMPLE", "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789", "p@ss word!",
@@ -152,3 +154,188 @@ def test_unreadable_file_is_an_error_not_a_traceback(content, tmp_path, capsys):
         p.write_text(content)
     assert main(["check", str(p), str(p)]) == 1
     assert capsys.readouterr().err.startswith("error: ")
+
+
+# ---------------------------------------------------------------- send
+
+class FakeApi(Api):
+    """Answers like DefectDojo from a list of findings, and keeps every request."""
+
+    def __init__(self, findings=(), **answers):
+        super().__init__("http://dojo.invalid", "token")
+        self.findings = [dict({"steps_to_reproduce": None, "file_path": "src/settings.py"}, **f) for f in findings]
+        self.answers = answers  # {"GET products/": [...]}: other lists
+        self.calls = []
+
+    def call(self, method, path, **kw):
+        self.calls.append((method, path, kw))
+        if path == "reimport-scan/":
+            return {"test": 34, "test_id": 34}
+        if method == "GET":
+            rows = self.answers.get("GET " + path, self.findings if path == "findings/" else [])
+            if path == "findings/" and callable(rows):
+                rows = rows(kw["params"])
+            start = kw["params"]["offset"]
+            page = rows[start:start + 2]  # small pages: more than one request
+            return {"results": page, "next": "more" if start + 2 < len(rows) else None}
+        if method == "PATCH":
+            number = int(path.split("/")[1])
+            for f in self.findings:
+                if f["id"] == number:
+                    f.update(kw["json"])
+        return {}
+
+    def sent(self, method):
+        return [(path, kw.get("json")) for m, path, kw in self.calls if m == method]
+
+
+ID = "hardcoded-credential|src/settings.py|"
+
+
+def test_sarif_has_one_rule_and_fingerprint_per_finding():
+    run, = to_sarif(read_scan(scan(item(), item(name="API_KEY", line=None, severity="Critical",
+                                                description=""))))["runs"]
+    rules = {r["id"]: r for r in run["tool"]["driver"]["rules"]}
+    key, password = run["results"]
+    assert run["tool"]["driver"]["name"] == "AI Hardcoded Credential"
+    assert len(rules) == 2 and all(r.startswith("hardcoded-credential-") for r in rules)
+    assert [r["fingerprints"] for r in (key, password)] == [{"aiFinding/v1": ID + "API_KEY"},
+                                                            {"aiFinding/v1": ID + "DB_PASSWORD"}]
+    assert rules[key["ruleId"]] == {"id": key["ruleId"], "properties": {"security-severity": "Critical"}}
+    assert rules[password["ruleId"]]["properties"] == {"security-severity": "High"}
+    assert rules[password["ruleId"]]["fullDescription"] == {"text": "text"}
+    assert password["message"] == {"text": "Password in code"}
+    assert key["locations"] == [{"physicalLocation": {"artifactLocation": {"uri": "src/settings.py"}}}]
+    assert password["locations"][0]["physicalLocation"]["region"] == {"startLine": 42}
+
+
+@pytest.mark.parametrize("keep_missing,close", [(False, "true"), (True, "false")])
+def test_send_uses_the_hierarchy(keep_missing, close):
+    api = FakeApi()
+    result = send(api, read_scan(scan(item())), keep_missing=keep_missing)
+    method, path, kw = api.calls[0]
+    assert (method, path) == ("POST", "reimport-scan/")
+    assert kw["data"] == {
+        "scan_type": "SARIF", "product_type_name": "gateway", "product_name": "gateway:shop",
+        "engagement_name": "gitlab", "test_title": "Hardcoded Credential", "auto_create_context": "true",
+        "deduplication_on_engagement": "true", "close_old_findings": close}
+    report = json.loads(kw["files"]["file"][1])
+    assert report["runs"][0]["results"][0]["fingerprints"] == {"aiFinding/v1": ID + "DB_PASSWORD"}
+    assert result == {"sent": 1, "updated": 0, "test": 34}
+
+
+def test_send_updates_only_what_changed():
+    api = FakeApi([{"id": 1, "unique_id_from_tool": ID + "DB_PASSWORD", "line": 42},
+                   {"id": 2, "unique_id_from_tool": ID + "API_KEY", "line": 50},
+                   {"id": 3, "unique_id_from_tool": ID + "OLD", "line": 7}])
+    result = send(api, read_scan(scan(item(line=97), item(name="API_KEY", line=50))))
+    assert api.sent("PATCH") == [("findings/1/", {"line": 97})]
+    assert result == {"sent": 2, "updated": 1, "test": 34}
+    assert all(kw["params"]["test"] == 34 for m, path, kw in api.calls if m == "GET")
+
+
+def test_send_keeps_the_known_line_when_the_scan_has_none():
+    api = FakeApi([{"id": 1, "unique_id_from_tool": ID + "DB_PASSWORD", "line": 42}])
+    send(api, read_scan(scan(item(line=None))))
+    assert api.sent("PATCH") == []
+
+
+def test_send_follows_a_moved_route_handler():
+    api = FakeApi([{"id": 1, "unique_id_from_tool": "missing-sso|GET|/api/orders", "line": 10,
+                    "file_path": "src/old.py"}])
+    send(api, read_scan(scan(route(), type="Missing SSO")))
+    assert api.sent("PATCH") == [("findings/1/", {"file_path": "src/orders.py"})]
+
+
+def test_send_updates_places():
+    api = FakeApi([{"id": 1, "unique_id_from_tool": ID + "DB_PASSWORD", "line": 42}])
+    twice = read_scan(scan(item(), item(line=80)))
+    places = "Reported at:\n- src/settings.py:42\n- src/settings.py:80"
+    send(api, twice)
+    send(api, twice)
+    assert api.sent("PATCH") == [("findings/1/", {"steps_to_reproduce": places})]
+    send(api, read_scan(scan(item())))
+    assert api.sent("PATCH")[1:] == [("findings/1/", {"steps_to_reproduce": ""})]
+
+
+@pytest.mark.parametrize("items", [[item()], [item(), item(line=80)]])
+def test_send_leaves_steps_written_by_a_person(items):
+    api = FakeApi([{"id": 1, "unique_id_from_tool": ID + "DB_PASSWORD", "line": 42,
+                    "steps_to_reproduce": "Open the page"}])
+    send(api, read_scan(scan(*items)))
+    assert api.sent("PATCH") == []
+
+
+def test_empty_complete_scan_is_sent():
+    api = FakeApi()
+    assert send(api, read_scan(scan())) == {"sent": 0, "updated": 0, "test": 34}
+    assert json.loads(api.calls[0][2]["files"]["file"][1])["runs"][0]["results"] == []
+
+
+@pytest.fixture
+def server():
+    """A server that answers every request with `status` and a body that must not be shown."""
+    class Handler(BaseHTTPRequestHandler):
+        status, seen = 400, []
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.seen.append((self.path, self.headers["Authorization"]))
+            self.send_response(self.status)
+            self.send_header("Location", "/login")
+            self.end_headers()
+            self.wfile.write(b"hunter2")
+
+        def log_message(self, *args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    Handler.url = "http://127.0.0.1:%d" % httpd.server_port
+    yield Handler
+    httpd.shutdown()
+    httpd.server_close()
+
+
+@pytest.mark.parametrize("status,shown", [(400, "HTTP 400"), (302, "HTTP 302"), (200, "not JSON")])
+def test_http_error_shows_no_body(server, status, shown):
+    server.status = status
+    with pytest.raises(ScanError) as e:
+        send(Api(server.url + "/", "t0ken"), read_scan(scan(item())))
+    assert shown in str(e.value) and "reimport-scan/" in str(e.value)
+    assert "hunter2" not in str(e.value) and "t0ken" not in str(e.value)
+    assert server.seen[-1] == ("/api/v2/reimport-scan/", "Token t0ken")
+
+
+def test_unreachable_server_is_an_error_not_a_traceback():
+    with pytest.raises(ScanError, match="ConnectionError"):
+        send(Api("http://127.0.0.1:9", "t0ken"), read_scan(scan(item())))
+
+
+@pytest.mark.parametrize("missing", ["DD_API_URL", "DD_API_TOKEN"])
+def test_missing_settings(missing, monkeypatch):
+    monkeypatch.setenv("DD_API_URL", "http://dojo.invalid")
+    monkeypatch.setenv("DD_API_TOKEN", "t")
+    monkeypatch.setenv(missing, "")
+    with pytest.raises(ScanError, match=missing):
+        api_from_env()
+
+
+@pytest.mark.parametrize("value,verify", [(None, True), ("true", True), ("False", False), ("/ca.pem", "/ca.pem")])
+def test_verify_setting(value, verify, monkeypatch):
+    monkeypatch.setenv("DD_API_URL", "http://dojo.invalid")
+    monkeypatch.setenv("DD_API_TOKEN", "t")
+    monkeypatch.delenv("DD_VERIFY", raising=False)
+    if value:
+        monkeypatch.setenv("DD_VERIFY", value)
+    assert api_from_env().session.verify == verify
+
+
+def test_send_command(tmp_path, monkeypatch, capsys):
+    api = FakeApi([{"id": 1, "unique_id_from_tool": ID + "DB_PASSWORD", "line": 7}])
+    monkeypatch.setattr("ai_findings.api_from_env", lambda: api)
+    assert main(["send", write(tmp_path / "s", scan(item())), "--keep-missing"]) == 0
+    assert capsys.readouterr().out == "findings sent: 1, updated: 1, DefectDojo test: 34\n"
+    assert api.calls[0][2]["data"]["close_old_findings"] == "false"
+    assert main(["send", write(tmp_path / "s", scan(item(), complete=False))]) == 1
+    assert len([c for c in api.calls if c[0] == "POST"]) == 1  # the partial scan sent nothing
