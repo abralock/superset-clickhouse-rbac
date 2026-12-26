@@ -12,7 +12,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "defectdojo"))
 
-from ai_findings import Api, ScanError, api_from_env, finding_id, main, read_scan, send, to_sarif  # noqa: E402
+from ai_findings import (Api, ScanError, api_from_env, finding_id, main, migrate, plan_migration,  # noqa: E402
+                         read_scan, send, to_sarif)
 
 # Invented; joined from parts so that a secret scanner does not report this file.
 SECRETS = ["AKIA" + "IOSFODNN7EXAMPLE", "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789", "p@ss word!",
@@ -339,3 +340,167 @@ def test_send_command(tmp_path, monkeypatch, capsys):
     assert api.calls[0][2]["data"]["close_old_findings"] == "false"
     assert main(["send", write(tmp_path / "s", scan(item(), complete=False))]) == 1
     assert len([c for c in api.calls if c[0] == "POST"]) == 1  # the partial scan sent nothing
+
+
+# ---------------------------------------------------------------- migrate
+
+def finding(number, **kw):
+    return dict({"id": number, "title": "Old words", "description": "", "file_path": "src/settings.py", "line": 42,
+                 "active": True, "false_p": False, "out_of_scope": False, "risk_accepted": False,
+                 "date": "2026-12-26", "unique_id_from_tool": None}, **kw)
+
+
+def fresh(number, name="DB_PASSWORD", **kw):
+    return finding(number, unique_id_from_tool=ID + name, **kw)
+
+
+FP = {"false_p": True, "active": False}
+OOS = {"out_of_scope": True, "active": False}
+CLOSED = {"active": False}
+
+
+def plan(old, new=None, scanned=None, **kw):
+    result = plan_migration(read_scan(scanned or scan(item())), old, [fresh(100)] if new is None else new, **kw)
+    return {key: value for key, value in result.items() if value}
+
+
+def test_open_copies_are_closed():
+    assert plan([finding(1), finding(2)]) == {"close": [1, 2]}
+
+
+@pytest.mark.parametrize("state,field", [(FP, "false_p"), (OOS, "out_of_scope")])
+def test_a_mark_is_copied(state, field):
+    assert plan([finding(1, **state), finding(2, **CLOSED)]) == {"mark": [(100, field, 1)]}
+
+
+def test_a_moved_line_is_matched_by_the_name():
+    assert plan([finding(1, line=7, title="Password DB_PASSWORD in code", **FP)]) == {"mark": [(100, "false_p", 1)]}
+    assert plan([finding(1, line=7, description="found `DB_PASSWORD`")]) == {"close": [1]}
+
+
+@pytest.mark.parametrize("title", ["DB_PASSWORD_OLD in code", "MY_DB_PASSWORD", "x.DB_PASSWORD", "Other"])
+def test_another_name_is_not_a_match(title):
+    assert plan([finding(1, line=7, title=title)]) == {"decide": [("unclear", [1])]}
+
+
+def test_a_route_is_matched_in_any_form():
+    scanned = scan(route(path="/api/orders/{id}"), type="Missing SSO")
+    new = [finding(100, unique_id_from_tool="missing-sso|GET|/api/orders/{}")]
+    for text in ("GET /api/orders/:order_id has no SSO", "no SSO on /api/orders/{x}"):
+        assert plan([finding(1, file_path="src/orders.py", line=99, title=text)], new, scanned) == {"close": [1]}
+    longer = finding(1, file_path="src/orders.py", line=99, title="no SSO on /api/orders/{x}/items")
+    assert plan([longer], new, scanned) == {"decide": [("unclear", [1])]}
+
+
+def test_two_candidates_are_unclear():
+    scanned, new = scan(item(), item(name="API_KEY")), [fresh(100), fresh(101, "API_KEY")]
+    assert plan([finding(1, **FP)], new, scanned) == {"decide": [("unclear", [1])]}
+
+
+def test_other_file_is_unclear_and_closed_ones_are_not_listed():
+    assert plan([finding(1, file_path="src/b.py"), finding(2, file_path="src/b.py", **CLOSED),
+                 finding(3, file_path=None)]) == {"decide": [("unclear", [1, 3])]}
+
+
+@pytest.mark.parametrize("old,reason", [
+    ([finding(1, **FP), finding(2)], "some copies marked, some open"),
+    ([finding(1, **FP), finding(2, **OOS)], "different marks"),
+    ([finding(1, risk_accepted=True, active=False), finding(2)], "risk accepted"),
+])
+def test_disagreeing_copies_are_left_to_a_person(old, reason):
+    assert plan(old) == {"decide": [(reason, [1, 2])]}
+
+
+def test_marked_wins_only_settles_marked_against_open():
+    assert plan([finding(1, **FP), finding(2)], marked_wins=True) == {"mark": [(100, "false_p", 1)], "close": [2]}
+    assert "decide" in plan([finding(1, **FP), finding(2, **OOS)], marked_wins=True)
+    assert "decide" in plan([finding(1, risk_accepted=True), finding(2)], marked_wins=True)
+
+
+@pytest.mark.parametrize("state", [FP, OOS, {"risk_accepted": True, "active": False}])
+def test_a_decision_on_the_new_finding_stays(state):
+    assert plan([finding(1, **FP)], [fresh(100, **state)]) == {}
+
+
+def test_the_earliest_found_date_is_copied():
+    old = [finding(1, date="2026-05-02"), finding(2, date="2026-03-01", **CLOSED), finding(3, date=None)]
+    assert plan(old)["date"] == [(100, "2026-03-01")]
+    undecided = [finding(1, date="2026-05-02", **FP), finding(2, date="2026-06-01")]
+    assert plan(undecided)["date"] == [(100, "2026-05-02")]
+    assert "date" not in plan([finding(1, date="2026-12-27")])
+
+
+def test_an_issue_that_was_not_sent_stops():
+    with pytest.raises(ScanError, match="run send first"):
+        plan([finding(1)], new=[])
+
+
+def dojo(old, new):
+    """Test 7 holds the old findings, test 34 the new ones; test 8 is another type."""
+    api = FakeApi(old + new, **{
+        "GET products/": [{"id": 1, "name": "gateway:shop-admin"}, {"id": 2, "name": "gateway:shop"}],
+        "GET engagements/": [{"id": 5, "name": "gitlab-old"}, {"id": 6, "name": "gitlab"}],
+        "GET tests/": [{"id": 7, "title": "Hardcoded Credential", "test_type_name": "Manual Code Review"},
+                       {"id": 8, "title": "Missing SSO", "test_type_name": "Manual Code Review"},
+                       {"id": 34, "title": "Hardcoded Credential",
+                        "test_type_name": "AI Hardcoded Credential Scan (SARIF)"}],
+        "GET findings/": lambda params: {
+            7: api.findings[:len(old)], 34: api.findings[len(old):]}.get(params["test"], [])})
+    return api
+
+
+def test_preview_changes_nothing():
+    api = dojo([finding(1, date="2026-01-01")], [fresh(100)])
+    result = migrate(api, read_scan(scan(item())))
+    assert (result["close"], result["date"]) == ([1], [(100, "2026-01-01")])
+    assert {method for method, _, _ in api.calls} == {"GET"}
+    params = [(path, kw["params"]) for _, path, kw in api.calls]
+    assert ("engagements/", {"product": 2, "name": "gitlab", "limit": 500, "offset": 0}) in params
+    assert ("tests/", {"engagement": 6, "limit": 500, "offset": 0}) in params
+
+
+def test_apply_marks_before_it_closes_and_a_second_run_does_nothing():
+    api = dojo([finding(1, date="2026-01-01", **FP), finding(2, line=7, title="DB_PASSWORD")], [fresh(100)])
+    migrate(api, read_scan(scan(item())), apply=True, marked_wins=True)
+    writes = [(m, path, kw["json"]) for m, path, kw in api.calls if m != "GET"]
+    assert writes == [
+        ("PATCH", "findings/100/", {"date": "2026-01-01"}),
+        ("PATCH", "findings/100/", {"false_p": True, "active": False, "verified": False}),
+        ("POST", "findings/100/notes/", {"entry": "False positive carried over from finding 1"}),
+        ("POST", "findings/2/close/", {"is_mitigated": True})]
+    api.findings[1]["active"] = False  # what closing does
+    again = migrate(api, read_scan(scan(item())), apply=True, marked_wins=True)
+    assert not any(again.values())
+
+
+def test_old_title_names_the_old_test():
+    api = dojo([finding(1)], [fresh(100)])
+    api.answers["GET tests/"][0]["title"] = "AI scan"
+    with pytest.raises(ScanError, match="--old-title"):
+        migrate(api, read_scan(scan(item())))
+    assert migrate(api, read_scan(scan(item())), old_title="AI scan")["close"] == [1]
+    assert migrate(api, read_scan(scan(item())), old_title="Manual Code Review")["close"] == [1]
+
+
+def test_migrate_before_send_stops():
+    api = dojo([finding(1)], [])
+    api.answers["GET tests/"].pop()
+    with pytest.raises(ScanError, match="run send first"):
+        migrate(api, read_scan(scan(item())), apply=True)
+    api.answers["GET products/"].pop()
+    with pytest.raises(ScanError, match="run send first"):
+        migrate(api, read_scan(scan(item())), apply=True)
+
+
+def test_migrate_command_prints_numbers_only(tmp_path, monkeypatch, capsys):
+    api = dojo([finding(1, date="2026-01-01"), finding(2, file_path="src/secret_place.py")], [fresh(100)])
+    monkeypatch.setattr("ai_findings.api_from_env", lambda: api)
+    path = write(tmp_path / "s", scan(item()))
+    assert main(["migrate", path]) == 0
+    out = capsys.readouterr().out
+    assert "old findings 2: unclear" in out
+    assert re.findall(r":\s+(\d+)$", out, re.M) == ["0", "1", "1", "1"]  # marks, dates, closed, to decide
+    assert out.endswith("Preview only. Nothing was changed. Add --apply to do it.\n")
+    assert not any(x in out for x in ("settings", "secret_place", "DB_PASSWORD", "Old words"))
+    assert main(["migrate", path, "--apply"]) == 0
+    assert "Preview" not in capsys.readouterr().out

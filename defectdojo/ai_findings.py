@@ -6,8 +6,10 @@ findings itself. The ID of a finding is made here, from the type, the file and t
 
   python ai_findings.py check OLD.json NEW.json    compare two scans of a repo; prints only counts
   python ai_findings.py send SCAN.json             import a scan (- reads standard input)
+  python ai_findings.py migrate SCAN.json          once per repo and type, after the first send: move
+                                                   the decisions on old findings to the new ones
 
-`send` needs DD_API_URL and DD_API_TOKEN; DD_VERIFY is true (default), false or a CA bundle path.
+`send` and `migrate` need DD_API_URL and DD_API_TOKEN; DD_VERIFY is true (default), false or a CA bundle path.
 Guide: docs/AI_FINDINGS.md. Works with DefectDojo 2.40 and 3.6, on Python 3.8+.
 Messages never show a name, title, route, file path, token or server answer: a finding is named by
 its position in the scan file (1 = first) or by its DefectDojo number.
@@ -290,6 +292,122 @@ def _send(args) -> None:
     print("findings sent: %(sent)d, updated: %(updated)d, DefectDojo test: %(test)s" % result)
 
 
+# ---------------------------------------------------------------- migrate
+
+def _mentions(text: str, label: str) -> bool:
+    """Does the text hold the label as a whole? DB_PASSWORD is not in DB_PASSWORD_OLD or x.DB_PASSWORD."""
+    if label.startswith("/"):
+        pattern = re.escape(label).replace(re.escape("{}"), r"(?:\{[^{}/]*\}|<[^<>/]*>|:\w+)")
+        return re.search(r"(?<![\w}>/.-])" + pattern + r"(?!/?[\w{<:-]|\.\w)", text) is not None
+    return re.search(r"(?<![\w.-])" + re.escape(label) + r"(?![\w\[-]|\.\w)", text) is not None
+
+
+def _candidates(old: dict, scan: dict) -> list:
+    path = (old.get("file_path") or "").replace("\\", "/")
+    path = path[2:] if path.startswith("./") else path
+    text = "%s\n%s" % (old.get("title") or "", old.get("description") or "")
+    return [f["id"] for f in scan["findings"]
+            if path in [place[0] for place in f["places"]]
+            and ((path, old.get("line") or 0) in f["places"] or (f["label"] and _mentions(text, f["label"])))]
+
+
+MARKS = {"false_p": "False positive", "out_of_scope": "Out of scope"}
+
+
+def plan_migration(scan: dict, old: list, new: list, marked_wins: bool = False) -> dict:
+    """What to change so that the new findings take over from the old ones. Changes nothing itself."""
+    def decided(f):
+        return any(f.get(mark) for mark in MARKS) or f.get("risk_accepted")
+
+    plan = {"date": [], "mark": [], "close": [], "decide": []}
+    pairs, unclear = {}, []
+    for f in sorted(old, key=lambda f: f["id"]):
+        ids = _candidates(f, scan)
+        if len(ids) == 1:
+            pairs.setdefault(ids[0], []).append(f)
+        elif f["active"] or decided(f):
+            unclear.append(f["id"])
+    if unclear:
+        plan["decide"].append(("unclear", unclear))
+
+    current = {f["unique_id_from_tool"]: f for f in new}
+    for key in sorted(pairs):
+        if key not in current:
+            raise ScanError("this scan has findings that are not in DefectDojo yet: run send first")
+        target, copies = current[key], pairs[key]
+        dates = [f["date"] for f in copies if f.get("date")]
+        if dates and target.get("date") and min(dates) < target["date"]:
+            plan["date"].append((target["id"], min(dates)))
+
+        marked = [f for f in copies if decided(f)]
+        still_open = [f["id"] for f in copies if f["active"] and not decided(f)]
+        reason = None
+        if any(f.get("risk_accepted") for f in marked):
+            reason = "risk accepted"
+        elif all(any(f.get(mark) for f in marked) for mark in MARKS):
+            reason = "different marks"
+        elif marked and still_open and not marked_wins:
+            reason = "some copies marked, some open"
+        if reason:
+            plan["decide"].append((reason, sorted([f["id"] for f in marked] + still_open)))
+            continue
+        if marked and not decided(target):
+            mark = next(mark for mark in MARKS if marked[0].get(mark))
+            plan["mark"].append((target["id"], mark, marked[0]["id"]))
+        plan["close"].extend(still_open)
+    return plan
+
+
+def _named(api: Api, path: str, name: str, **params) -> int:
+    for row in api.list(path, name=name, **params):
+        if row["name"] == name:  # the server's filter also finds longer names
+            return row["id"]
+    raise ScanError("this repo or source is not in DefectDojo yet: run send first")
+
+
+def migrate(api: Api, scan: dict, old_title=None, apply: bool = False, marked_wins: bool = False) -> dict:
+    old_title = old_title or scan["type"]
+    product = _named(api, "products/", "%s:%s" % (scan["suite"], scan["repo"]))
+    engagement = _named(api, "engagements/", scan["source"], product=product)
+    new_type = tool_name(scan["type"]) + " Scan (SARIF)"
+    tests = api.list("tests/", engagement=engagement)
+    new_tests = [t["id"] for t in tests if t["test_type_name"] == new_type and t["title"] == scan["type"]]
+    if not new_tests:
+        raise ScanError("this type is not in DefectDojo yet: run send first")
+    old_tests = [t["id"] for t in tests
+                 if t["test_type_name"] != new_type and old_title in (t["title"], t["test_type_name"])]
+    if not old_tests:
+        raise ScanError("no old test with this title or type: name it with --old-title")
+
+    old = [f for test in old_tests for f in api.list("findings/", test=test)]
+    new = [f for test in new_tests for f in api.list("findings/", test=test)]
+    plan = plan_migration(scan, old, new, marked_wins)
+    if apply:
+        for number, date in plan["date"]:
+            api.call("PATCH", "findings/%d/" % number, json={"date": date})
+        for number, mark, source in plan["mark"]:
+            api.call("PATCH", "findings/%d/" % number, json={mark: True, "active": False, "verified": False})
+            api.call("POST", "findings/%d/notes/" % number,
+                     json={"entry": "%s carried over from finding %d" % (MARKS[mark], source)})
+        for number in plan["close"]:  # last: a run that stops halfway leaves the old ones open
+            api.call("POST", "findings/%d/close/" % number, json={"is_mitigated": True})
+    return plan
+
+
+def _migrate(args) -> None:
+    plan = migrate(api_from_env(), load_scan(args.scan), args.old_title, args.apply, args.marked_wins)
+    print("decisions to copy to new findings: %5d" % len(plan["mark"]))
+    print("found dates to copy:               %5d" % len(plan["date"]))
+    print("old open findings to close:        %5d" % len(plan["close"]))
+    print("old findings for you to decide:    %5d" % sum(len(numbers) for _, numbers in plan["decide"]))
+    for reason, numbers in plan["decide"]:
+        print("  old findings %s: %s" % (", ".join(map(str, numbers)), reason))
+    if args.apply:
+        print("Done. The findings for you to decide were left as they are.")
+    else:
+        print("Preview only. Nothing was changed. Add --apply to do it.")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -302,6 +420,13 @@ def main(argv=None) -> int:
     sender.add_argument("--keep-missing", action="store_true",
                         help="leave findings open that this scan does not report")
     sender.set_defaults(run=_send)
+    mover = commands.add_parser("migrate", help="move decisions on old findings to the new ones (a preview)")
+    mover.add_argument("scan", help="the scan file that was sent")
+    mover.add_argument("--old-title", help="title or test type of the old test (default: the scan's type)")
+    mover.add_argument("--marked-wins", action="store_true",
+                       help="when some old copies are marked and others open, copy the mark")
+    mover.add_argument("--apply", action="store_true", help="make the changes")
+    mover.set_defaults(run=_migrate)
     args = parser.parse_args(argv)
     try:
         args.run(args)
