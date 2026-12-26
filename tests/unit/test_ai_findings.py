@@ -83,7 +83,8 @@ def test_ordinary_names_are_accepted(name):
     assert finding_id("T", item(name=name), 1).endswith("|" + name)
 
 
-@pytest.mark.parametrize("secret", SECRETS)
+# Plain ids: pytest writes them into .pytest_cache, where the repo's secret scan would find the tokens.
+@pytest.mark.parametrize("secret", SECRETS, ids=["aws", "github", "symbols", "random", "jwt", "short"])
 def test_secret_as_name_is_refused_and_not_shown(secret, tmp_path, capsys):
     p = write(tmp_path / "s.json", scan(item(), item(name=secret)))
     assert main(["check", p, p]) == 1
