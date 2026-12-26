@@ -1,6 +1,6 @@
 # One finding stays one finding: AI scan results in DefectDojo
 
-Date: 2026-12-26. Status: waiting for the user's approval.
+Date: 2026-12-26. Status: approved by the user (2026-12-26).
 
 ## Intent
 
@@ -73,7 +73,8 @@ and calls it instead of creating findings itself.
 
 - `name` must look like a variable or key. Anything else stops the run, and the message gives only the position in the
   file, never the value. A credential without a name is sent as `unnamed`: all of those in one file are one finding.
-- The same ID several times in a scan becomes one finding whose description lists every place.
+- The same ID several times in a scan becomes one finding that lists every place under Steps to Reproduce. (Changed while
+  planning: a re-import does not refresh the description, so the list would go stale there.)
 
 **`send`** builds the SARIF file, sends it to `reimport-scan`, then updates the line of findings that moved.
 
@@ -90,6 +91,8 @@ and calls it instead of creating findings itself.
   the old finding. It deletes nothing.
 - Pairs that are unclear, copies whose marks disagree, and accepted risks are left alone and listed by finding number for
   a person to decide.
+- `--marked-wins` (added while planning): when some copies are marked false positive and others are open, the mark wins. Off by
+  default. Without it these are left for a person.
 - Closed old findings stay in the dashboard's history as mitigated or false positive.
 
 ## Limit
