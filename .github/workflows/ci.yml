@@ -89,7 +89,7 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.defectdojo.yml --profile defectdojo \
             exec -T dd-uwsgi grep -E '^__version__ = .2\.40\.3.$' /app/dojo/__init__.py
       - name: Sync, RBAC / RLS and end-to-end test
-        run: make defectdojo-seed sync-full rbac verify test-integration T=tests/integration/test_e2e_sync.py
+        run: make defectdojo-seed sync-full rbac verify test-integration T="tests/integration/test_e2e_sync.py tests/integration/test_ai_findings.py"
       - name: Logs on failure
         if: failure()
         run: |

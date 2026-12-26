@@ -117,6 +117,7 @@ AGENTS.md                         this file
 README.md                         human quick start
 docs/MANUAL_SETUP.md              step-by-step manual setup of roles + RLS in the web UI
 docs/DEFECTDOJO_ACCESS.md         who sees what in DefectDojo: suites, people and groups in the web pages, with screenshots (3.6 and 2.40)
+docs/AI_FINDINGS.md               AI scan findings that stay the same finding when lines or wording change: JSON file, prompt, moving old findings
 docs/REPO_SOURCE.md               flow diagrams and screenshots of the repo source (Engagements gitlab / azure)
 docs/presentation/                leadership briefing: PowerPoint deck, the brief to recreate it, two screenshots (synthetic data)
 docker-compose.yml                full stack
@@ -139,6 +140,7 @@ airflow/dags/defectdojo_clickhouse_sync.py   the two DAGs (thin wrappers; run on
 airflow/dags/dd_sync/             sync logic, plain Python 3.8+ with only `requests`; no Airflow imports
                                   (also the CLI: `python -m dd_sync incremental|full`)
 defectdojo/seed.py                mock data + users in a DefectDojo 2.40 or 3.x (`--prefix`, `--print-mapping`)
+defectdojo/ai_findings.py         for the team's own AI scan script: stable IDs, import, moving old findings (one file, copied alone; §5)
 docker-compose.defectdojo.yml     test only: DefectDojo 3.6.201 on the hardened images
 docker-compose.keycloak.yml       test only: a Keycloak, and Keycloak sign-in in the test DefectDojo
 keycloak/                         test only: realm.json (client, groups, demo users) and groups.yaml (Keycloak group -> Product Types)
@@ -833,6 +835,26 @@ make keycloak-down    # removes Keycloak; DefectDojo goes on without the button
 - `make defectdojo-up` while Keycloak runs switches sign-in **off** again: rerun `make keycloak-up`. `make defectdojo-down`
   leaves Keycloak running: run `make keycloak-down` too.
 
+### AI scan findings (stable IDs)
+
+Guide: `docs/AI_FINDINGS.md`. `POST /api/v2/findings/` never compares, so an AI scan script that uses it adds every issue again
+on each run. `defectdojo/ai_findings.py` (Python 3.8+, `requests`, no import from this repo, so it can be copied alone) makes an ID
+from type + file + variable name, or type + method + route, and sends it as a SARIF fingerprint to `reimport-scan`. Commands:
+`check` (two scan files, prints only counts), `send`, `migrate` (once; a preview without `--apply`). Tested on 2.40.3 and 3.6.201
+(`tests/integration/test_ai_findings.py`). Keep these when changing it:
+
+- **One tool name per type** (`AI <type>`). With a shared name, 2.40.3 closes the open findings of one type when another type is
+  imported into the Engagement for the first time.
+- **The rule name in the SARIF file** puts the ID into the description. DefectDojo accepts the ID *or* a hash of title, line, file and
+  description; the hash is not renewed when a line moves. Without the name, two issues with the same words get mixed up: one is closed, or
+  hidden behind the other's false positive.
+- `migrate` copies a decision only when the old text names the variable, or method and route (DefectDojo stores titles in title case).
+- **One finding per ID in a report.** 3.6 drops an ID that repeats, and those findings come back as new after a move.
+- A re-import updates neither line, description nor severity of a known finding. `send` updates line, file and the list of places
+  afterwards, never a status.
+- The algorithm for SARIF is "ID or hash" by default in both versions. The generic format ignores the ID by default.
+- Never print a name, path, title or server answer: the findings are corporate data and a wrong `name` may be a secret.
+
 ### Give people access in DefectDojo by hand
 
 `docs/DEFECTDOJO_ACCESS.md` shows it with screenshots. 3.6 open source has no user groups and no roles: add people to the
@@ -1186,6 +1208,7 @@ are unchanged.
 | Airflow warns that connection type `http` is unknown / stored as `generic` | the slim image has no HTTP provider; harmless for the DAG (§5 "The Airflow sandbox") |
 | Source column or filter is empty for a repo, or a repo is called `gitlb`, `main`, ... | (1) the Engagement is not named after a source system (§5 "DefectDojo sync": `gitlab`, `azure`, `azure-devops`; a typo such as `gitlb`), so it is read the earlier way: the Engagement name becomes the repo, and the source is empty unless the name has a `gitlab:` / `azure:` prefix or the finding a `scm:<name>` tag. Rename the Engagement; (2) it was renamed (or tagged) after the finding was synced: a rename does not move `last_status_update`, so wait for the daily full sync or run `make sync-full`; (3) the Airflow DAG folder still has the older `airflow/dags/`: it shows the repo as `gitlab` with an empty source; (4) `make migrate` was not run: the column is missing (§5 "Upgrade to the release with the `source` column") |
 | Repo shows the suite in front (`gateway:billing-api`) or the whole Product name | the Product's Engagement is not named after a source system (see the row above), or the Product name has no colon or nothing after it. `repo` is the Product name after the first colon only when the Engagement is `gitlab` / `azure` / `azure-devops` |
+| An AI finding comes back as new after a line moved | the script creates findings with `POST /api/v2/findings/`, which never compares: use `defectdojo/ai_findings.py` (§5 "AI scan findings"). If it is used already, the ID changed: the AI wrote another `name` or `route`, or the file was renamed. Compare two scans with its `check` command |
 | A finding that exists in GitLab and in Azure DevOps shows for one source only | duplicate detection is on (System Settings → *Deduplicate findings*), so DefectDojo marked the other one as a duplicate (it compares across the whole Product), and the sync removes duplicates. Set `deduplication_on_engagement` on both Engagements (§5 "DefectDojo sync"); findings already marked stay duplicates until you reset them in DefectDojo |
 | Source shows two names, e.g. `azure-devops,gitlab` | earlier layout: the Engagement has no name prefix and the finding carries two different `scm:` tags; rename the Engagement (or remove the wrong tag), then a full sync |
 | GitLab and Azure DevOps findings of a same-named repo are mixed in one repo | both imports used the same `engagement_name` (and Product): use `gitlab` and `azure` (§5 "DefectDojo sync"). Findings already imported into the shared Engagement stay there; re-import each source into its own Engagement and close or delete the mixed one |
