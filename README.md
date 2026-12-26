@@ -125,6 +125,7 @@ the Product (repo). The API and these docs keep the old names.
    ![The retail user is refused](docs/images/defectdojo-36/14-retail-denied.png)
 
 To set up suites, people and groups yourself, see [docs/DEFECTDOJO_ACCESS.md](docs/DEFECTDOJO_ACCESS.md).
+If your own AI scan reports the same issue as new after a line moved, see [docs/AI_FINDINGS.md](docs/AI_FINDINGS.md).
 
 (Headless screenshots of the test setup with DefectDojo 3.6.201: demo data, plus one Trivy report imported into the Product
 `gateway:payments-api`, which the seed does not create. The same steps on 2.40.3, the corporate version, are in
