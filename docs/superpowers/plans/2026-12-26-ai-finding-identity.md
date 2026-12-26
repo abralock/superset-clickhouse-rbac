@@ -183,7 +183,8 @@ gone:                            1
 **Interfaces:**
 - Consumes: `Api`, `read_scan`, `tool_name`.
 - Produces: `plan_migration(scan: dict, old: list, new: list) -> dict` (pure; `old`/`new` are API findings) with keys
-  `mark` (list of `(new_number, field, old_number)`, `field` is `false_p` or `out_of_scope`), `close` (old numbers), `decide`
+  `mark` (list of `(new_number, field, old_number)`, `field` is `false_p` or `out_of_scope`), `date` (list of `(new_number, "YYYY-MM-DD")`),
+  `close` (old numbers), `decide`
   (list of `(reason, [old numbers])`); `migrate(api, scan, old_title=None, apply=False, marked_wins=False) -> dict` returning the plan.
 
 **Rules:**
@@ -195,9 +196,11 @@ gone:                            1
   Marked and active copies together → `decide`, reason `some copies marked, some open`, unless `marked_wins`. Only marked → copy the mark.
   Only active → close them. With `marked_wins`: copy the mark and close the active copies. Closed and unmarked copies are ignored.
 - A new finding that already has the mark is not marked again.
+- Found date: the earliest `date` of **all** old findings paired with the ID, also closed copies and those under `decide`, when it is earlier than
+  the new finding's `date`. `PATCH findings/<new>/` `{"date": ...}`. (Asked for by the user on 2026-12-26.)
 - With `apply`: `PATCH findings/<new>/` `{<field>: true, "active": false, "verified": false}`; `POST findings/<new>/notes/`
   `{"entry": "<False positive|Out of scope> carried over from finding <old>"}`; then `POST findings/<old>/close/` `{"is_mitigated": true}`. Marks before closes.
-- CLI: `migrate SCAN.json [--old-title TEXT] [--marked-wins] [--apply]`. Prints the three counts, every `decide` entry with its numbers, and
+- CLI: `migrate SCAN.json [--old-title TEXT] [--marked-wins] [--apply]`. Prints the four counts, every `decide` entry with its numbers, and
   without `--apply` the last line `Preview only. Nothing was changed. Add --apply to do it.`
 
 - [ ] **Step 1: Write the failing tests**, one per rule: line match; moved line with the name in the title; name of another variable
@@ -225,7 +228,7 @@ gone:                            1
   - `test_same_variable_twice_stays_one_finding`: two places, both moved in the second scan; one finding, both new places in `steps_to_reproduce`.
   - `test_empty_scan_closes_only_its_type`.
   - `test_migrate`: old findings created with `POST findings/` in a `Manual Code Review` Test, one false positive, one out of scope, one open; `send`, preview
-    (nothing changed), `apply`, then `send` with moved lines: both marks still there, old open finding closed, a second `apply` plans nothing.
+    (nothing changed), `apply`, then `send` with moved lines: both marks still there, the original found dates kept, old open finding closed, a second `apply` plans nothing.
 - [ ] **Step 2:** Push the branch and open a **draft** pull request; CI runs both jobs (the local Docker VM has too little free memory).
   Expected: `build-scan-test` (3.6.201) and `sync-defectdojo-2-40` pass, and both logs show the new tests as passed, not skipped.
 - [ ] **Step 3:** Prove the trap test works: on a throwaway commit in a `tmp/` branch make `tool_name` return `"AI Scan"`; expected: `test_types_do_not_close_each_other`

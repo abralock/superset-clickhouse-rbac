@@ -91,6 +91,7 @@ and calls it instead of creating findings itself.
   the old finding. It deletes nothing.
 - Pairs that are unclear, copies whose marks disagree, and accepted risks are left alone and listed by finding number for
   a person to decide.
+- The new finding gets the earliest found date of its old copies, so trends and ages stay right. (Asked for by the user.)
 - `--marked-wins` (added while planning): when some copies are marked false positive and others are open, the mark wins. Off by
   default. Without it these are left for a person.
 - Closed old findings stay in the dashboard's history as mitigated or false positive.
